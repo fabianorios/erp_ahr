@@ -17,6 +17,8 @@ import { ContasPage } from "@/routes/contas";
 import { AssinarPage } from "@/routes/assinar";
 import { FluxoPage } from "@/routes/fluxo";
 import { MargemPage } from "@/routes/margem";
+import { VisitasPage } from "@/routes/visitas";
+import { VisitaPage } from "@/routes/visita";
 import { Shell, TelaAcesso } from "@/components/erp/shell";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -25,6 +27,7 @@ export function App() {
   const [sessao, setSessao] = useState<Session | null>(null);
   const [pronto, setPronto] = useState(false);
   const [papel, setPapel] = useState("");
+  const [nome, setNome] = useState("");
   const [avisoPapel, setAvisoPapel] = useState("");
 
   useEffect(() => {
@@ -43,6 +46,7 @@ export function App() {
   useEffect(() => {
     if (!sessao) {
       setPapel("");
+      setNome("");
       setAvisoPapel("");
       return;
     }
@@ -52,14 +56,16 @@ export function App() {
       headers: { Authorization: `Bearer ${sessao.access_token}` },
     })
       .then(async (resposta) => {
-        const corpo = (await resposta.json().catch(() => ({}))) as { papel?: string; message?: string };
+        const corpo = (await resposta.json().catch(() => ({}))) as { papel?: string; nome?: string; message?: string };
         if (!ativo) return;
         if (!resposta.ok) {
           setPapel("");
+          setNome("");
           setAvisoPapel(corpo.message ?? "Sem papel de equipe.");
           return;
         }
         setPapel(corpo.papel ?? "");
+        setNome(corpo.nome ?? "");
         setAvisoPapel("");
       })
       .catch(() => {
@@ -99,7 +105,7 @@ export function App() {
   }
 
   return (
-    <AuthProvider value={{ canEdit: true, email: sessao.user.email ?? "" }}>
+    <AuthProvider value={{ canEdit: true, email: sessao.user.email ?? "", nome }}>
       <Shell email={sessao.user.email ?? ""} papel={papel} onSair={() => void supabase?.auth.signOut()}>
         <Rotas />
       </Shell>
@@ -130,6 +136,9 @@ function Rotas() {
       <Route path="/contas/:id" element={<ContasPage />} />
       <Route path="/fluxo" element={<FluxoPage />} />
       <Route path="/margem" element={<MargemPage />} />
+      <Route path="/visitas" element={<VisitasPage />} />
+      <Route path="/visitas/nova" element={<VisitaPage />} />
+      <Route path="/visitas/:id" element={<VisitaPage />} />
     </Routes>
   );
 }

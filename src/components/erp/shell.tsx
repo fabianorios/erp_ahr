@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 
-type IconeNome = "inicio" | "cadastros" | "financeiro" | "pessoal" | "propostas" | "contratos" | "fluxo" | "margem";
+type IconeNome = "inicio" | "cadastros" | "financeiro" | "pessoal" | "propostas" | "contratos" | "visitas" | "fluxo" | "margem";
 type Item = { href: string; rotulo: string };
 type Entrada =
   | { tipo: "link"; href: string; rotulo: string; icone: IconeNome }
@@ -30,6 +30,7 @@ const menu: Entrada[] = [
   { tipo: "link", href: "/pessoal", rotulo: "Pessoal", icone: "pessoal" },
   { tipo: "link", href: "/propostas", rotulo: "Propostas", icone: "propostas" },
   { tipo: "link", href: "/contratos", rotulo: "Contratos", icone: "contratos" },
+  { tipo: "link", href: "/visitas", rotulo: "Visitas", icone: "visitas" },
   { tipo: "link", href: "/fluxo", rotulo: "Fluxo", icone: "fluxo" },
   { tipo: "link", href: "/margem", rotulo: "Margem", icone: "margem" },
 ];
@@ -262,6 +263,14 @@ function tracos(nome: IconeNome | "documento" | "painel" | "chevron"): ReactNode
         <>
           <path d="M8 3h8l4 4v14H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" />
           <path d="M8 13h8M8 17h5" />
+        </>
+      );
+    case "visitas":
+      return (
+        <>
+          <path d="M9 5h6a1 1 0 0 1 1 1v1H8V6a1 1 0 0 1 1-1z" />
+          <path d="M8 7H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-2" />
+          <path d="M9 13h6M9 17h4" />
         </>
       );
     case "fluxo":

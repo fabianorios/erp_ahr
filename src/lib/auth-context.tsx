@@ -1,8 +1,8 @@
 import { createContext, useContext, type ReactNode } from "react";
 
-export type SessaoErp = { canEdit: boolean; email: string };
+export type SessaoErp = { canEdit: boolean; email: string; nome: string };
 
-const AuthContext = createContext<SessaoErp>({ canEdit: false, email: "" });
+const AuthContext = createContext<SessaoErp>({ canEdit: false, email: "", nome: "" });
 
 export function AuthProvider({ value, children }: { value: SessaoErp; children: ReactNode }) {
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

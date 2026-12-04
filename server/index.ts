@@ -6,6 +6,7 @@ import { lerPdfDoTitulo, lerPdfNfseDoTitulo, situacaoKit, tratarAvisoCora } from
 import { lerAvisoWebhook } from "../src/services/erp/cora.ts";
 import { executarGravacao } from "./gravacoes.ts";
 import { gerarPdfDaProposta } from "./proposta-pdf.ts";
+import { executarVisita, gerarPdfDaVisita } from "./visitas.ts";
 
 const url = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
 const anon = process.env.VITE_SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -97,6 +98,10 @@ async function gravar(token: string, acao: string, corpo: unknown): Promise<{ st
       const resultado = await executarAssinatura(admin, acao, corpo, { email: acesso.email ?? "", nome: acesso.nome ?? "AHR" });
       return { status: 200, corpo: resultado };
     }
+    if (acao.startsWith("visita.")) {
+      const resultado = await executarVisita(admin, acao, corpo, { nome: acesso.nome ?? "", email: acesso.email ?? "" });
+      return { status: 200, corpo: resultado };
+    }
     const resultado = await executarGravacao(admin, acao, corpo);
     return { status: 200, corpo: resultado };
   } catch (error) {
@@ -175,7 +180,7 @@ const server = createServer((req, res) => {
     }
     if (req.method === "POST" && url === "/api/acesso") {
       const acesso = await papelDe(tokenDe(req), true);
-      if (acesso.papel) json(res, 200, { papel: acesso.papel });
+      if (acesso.papel) json(res, 200, { papel: acesso.papel, nome: acesso.nome ?? "" });
       else json(res, acesso.status, { message: acesso.message ?? "Sem papel de equipe." });
       return;
     }
@@ -233,6 +238,27 @@ const server = createServer((req, res) => {
       } catch (error) {
         const message = error instanceof Error ? error.message : "Não foi possível abrir o PDF.";
         json(res, error instanceof DomainError ? 404 : 500, { message });
+      }
+      return;
+    }
+    const pdfVisita = /^\/api\/visitas\/([0-9a-f-]{36})\/pdf$/i.exec(url);
+    if (req.method === "POST" && pdfVisita) {
+      const acesso = await papelDe(tokenDe(req));
+      if (!acesso.papel) {
+        json(res, acesso.status, { message: acesso.message ?? "Sem papel de equipe." });
+        return;
+      }
+      try {
+        const gerado = await gerarPdfDaVisita(admin, pdfVisita[1]);
+        res.writeHead(200, {
+          "content-type": "application/pdf",
+          "content-disposition": `attachment; filename="${gerado.nome}"`,
+          "cache-control": "no-store",
+        });
+        res.end(gerado.pdf);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Não foi possível gerar o PDF.";
+        json(res, error instanceof DomainError ? 400 : 500, { message });
       }
       return;
     }

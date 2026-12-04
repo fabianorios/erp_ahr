@@ -6,6 +6,8 @@ import { centsToReais, enderecoCompleto, formatBrl, mascaraCnpj, mascaraCpf, mas
 
 const ROTULOS: Record<string, string> = {
   rascunho: "Rascunho",
+  finalizado: "Finalizado",
+  enviado: "Enviado ao Cliente",
   enviada: "Enviada",
   aceita: "Aceita",
   recusada: "Recusada",
