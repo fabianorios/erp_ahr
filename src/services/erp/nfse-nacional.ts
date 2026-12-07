@@ -144,6 +144,28 @@ export function instanteBrasil(agora: Date): string {
   return `${pegar("year")}-${pegar("month")}-${pegar("day")}T${pegar("hour")}:${pegar("minute")}:${pegar("second")}-03:00`;
 }
 
+const MARGEM_EMISSAO_MS = 120_000;
+
+/** dhEmi e dCompet no dia do processamento em São Paulo, dois minutos antes, nunca no futuro. */
+export function emissaoDps(agora: Date): { emitidoEm: string; competencia: string } {
+  const hoje = instanteBrasil(agora).slice(0, 10);
+  const recuado = instanteBrasil(new Date(agora.getTime() - MARGEM_EMISSAO_MS));
+  const emitidoEm = recuado.slice(0, 10) === hoje && Date.parse(recuado) <= agora.getTime()
+    ? recuado
+    : `${hoje}T00:00:00-03:00`;
+  return { emitidoEm, competencia: hoje };
+}
+
+/** Se dhEmi vier depois do processamento, ou num dia futuro, troca pelo instante de emissaoDps. O vencimento não entra aqui. */
+export function limitarEmissaoDps(emitidoEm: string, agora: Date): { emitidoEm: string; competencia: string } {
+  const hoje = instanteBrasil(agora).slice(0, 10);
+  const dia = emitidoEm.slice(0, 10);
+  const instante = Date.parse(emitidoEm);
+  const valido = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}-03:00$/.test(emitidoEm) && Number.isFinite(instante);
+  if (valido && dia <= hoje && instante <= agora.getTime()) return { emitidoEm, competencia: dia };
+  return emissaoDps(agora);
+}
+
 /** Seis dígitos da lista nacional. Item com quatro dígitos recebe 01 no fim, como na nota autorizada. */
 export function codigoTributacaoNacional(item: string): string {
   const digitos = somenteDigitos(item);
@@ -240,15 +262,16 @@ export function validarPedidoNfse(input: PedidoNfse): PedidoNfseValidado {
   if (banco && (banco.length < 2 || banco.length > 80)) throw new DomainError("Informe o banco de recebimento.");
   if (input.ambiente !== 1 && input.ambiente !== 2) throw new DomainError("O ambiente do Emissor Nacional é inválido.");
   idDps(cMunPrestador, cnpj, input.serie, input.numeroDps);
-  const competencia = assertData(input.emitidoEm.slice(0, 10), "Emissão");
+  const emissao = limitarEmissaoDps(input.emitidoEm, new Date());
   return {
     ...input,
+    emitidoEm: emissao.emitidoEm,
     clienteId,
     centroId,
     descricao,
     valor: centsToReais(divisao.valorCents),
     vencimento,
-    competencia,
+    competencia: emissao.competencia,
     documento,
     nome,
     cep,

@@ -15,7 +15,9 @@ import {
   idDps,
   idPedidoCancelamento,
   codigoTributacaoNacional,
+  emissaoDps,
   instanteBrasil,
+  limitarEmissaoDps,
   lerCancelamentoAceito,
   lerNotaAutorizada,
   montarDps,
@@ -108,6 +110,25 @@ describe("emissão no Emissor Nacional", () => {
     assert.match(montarDps(pedido({ codigoMunicipal: "020" })), /<cTribMun>020<\/cTribMun>/);
     assert.doesNotMatch(montarDps(pedido({ codigoMunicipal: "3360500" })), /<cTribMun>/);
     assert.equal(instanteBrasil(new Date("2026-11-06T11:00:00Z")).startsWith("2026-11-06T08:00:00"), true);
+    const processamento = new Date("2026-12-07T13:00:00Z");
+    const emissao = emissaoDps(processamento);
+    assert.equal(emissao.competencia, "2026-12-07");
+    assert.equal(emissao.emitidoEm, "2026-12-07T09:58:00-03:00");
+    assert.ok(Date.parse(emissao.emitidoEm) <= processamento.getTime());
+    const meiaNoite = emissaoDps(new Date("2026-12-07T03:00:30Z"));
+    assert.equal(meiaNoite.emitidoEm, "2026-12-07T00:00:00-03:00");
+    assert.equal(meiaNoite.competencia, "2026-12-07");
+    const limitado = limitarEmissaoDps("2026-12-29T23:00:00-03:00", processamento);
+    assert.equal(limitado.emitidoEm, "2026-12-07T09:58:00-03:00");
+    assert.equal(limitado.competencia, "2026-12-07");
+    assert.equal(limitarEmissaoDps("2026-11-06T08:00:00-03:00", processamento).emitidoEm, "2026-11-06T08:00:00-03:00");
+    const notaFutura = montarDps(pedido({ vencimento: "2026-12-29", emitidoEm: "2026-12-29T23:00:00-03:00", competencia: "2026-12-29" }));
+    const hoje = instanteBrasil(new Date()).slice(0, 10);
+    assert.match(notaFutura, new RegExp(`<dhEmi>${hoje}T`));
+    assert.match(notaFutura, new RegExp(`<dCompet>${hoje}</dCompet>`));
+    assert.doesNotMatch(notaFutura, /2026-12-29/);
+    const dhEmi = /<dhEmi>([^<]+)<\/dhEmi>/.exec(notaFutura)?.[1] ?? "";
+    assert.ok(Date.parse(dhEmi) <= Date.now());
     const futuro = montarDps(pedido({ vencimento: "2026-11-02", competencia: "2026-11-02" }));
     assert.match(futuro, /<dCompet>2026-11-06<\/dCompet>/);
     assert.doesNotMatch(montarDps(pedido({ vencimento: "2026-12-20", competencia: "2026-12-20" })), /<dCompet>2026-12/);

@@ -10,6 +10,7 @@ import { DomainError, centsToReais } from "../src/services/erp/domain.ts";
 import {
   ambienteNfse,
   codigoIbgeConhecido,
+  emissaoDps,
   instanteBrasil,
   lerCancelamentoAceito,
   lerNotaAutorizada,
@@ -501,7 +502,7 @@ export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, un
   if (!centro?.ativo) throw new DomainError("Informe o centro de custo.");
   const prestador = configPrestador();
   const agora = new Date();
-  const emitidoEm = instanteBrasil(agora);
+  const emissao = emissaoDps(agora);
   const vencimento = salvo?.vencimento ?? texto(dados, "vencimento");
   const cep = String(cliente.cep ?? "").replace(/\D/g, "");
   const pedido = validarPedidoNfse({
@@ -510,7 +511,7 @@ export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, un
     valor: salvo?.valor ?? texto(dados, "valor"),
     vencimento,
     parcelas: salvo ? undefined : parcelasDoPedido(dados),
-    competencia: emitidoEm.slice(0, 10),
+    competencia: emissao.competencia,
     centroId,
     forma: salvo?.forma ?? texto(dados, "forma"),
     banco: salvo?.banco ?? texto(dados, "banco"),
@@ -534,7 +535,7 @@ export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, un
     aliquota: prestador.aliquota,
     serie: prestador.serie,
     numeroDps: numeroDps(agora, agora.getMilliseconds()),
-    emitidoEm,
+    emitidoEm: emissao.emitidoEm,
     ambiente: prestador.ambiente,
   });
   const xml = assinarDps(montarDps(pedido), prestador.chave, prestador.certificado);
