@@ -12,9 +12,9 @@ import { ListaFinanceira, filtroVisivelVazio, type LinhaLista } from "@/componen
 import { textoParcela } from "@/components/erp/rotulos-titulo";
 import { useAuth } from "@/lib/auth-context";
 import { abrirPdfBoleto, abrirPdfNfse, atualizarTitulo, buscarPdfNfse, cancelarNfseNacional, criarTituloAvulso, emitirNfNacional, excluirTitulo, listarCentros, listarClientesFinanceiros, listarTitulos, obterTitulo, type TituloItem } from "@/services/erp/api";
-import { DomainError, formatBrl, podeExcluirTitulo, reaisToCents } from "@/services/erp/domain";
+import { DomainError, centsToReais, formatBrl, montarTitulosAvulsos, podeExcluirTitulo, reaisToCents } from "@/services/erp/domain";
 import { passaFiltro, type CriterioLista } from "@/services/erp/lista";
-import { dividirNota } from "@/services/erp/nfse-nacional";
+import { dividirNota, podeEmitirNfse } from "@/services/erp/nfse-nacional";
 
 const ORIGENS = ["Word", "Outro sistema"] as const;
 const vazio = {
@@ -221,6 +221,7 @@ function FormularioReceber({ id, incluindo, alterando }: { id?: string; incluind
     if (aberto.data?.id === id) abrir(aberto.data);
   }, [id, aberto.data]);
 
+  const tituloExibido = (id && aberto.data?.id === id ? aberto.data : null) ?? editando;
   const avulso = !editando || (!editando.propostaId && !editando.contratoId);
   const podeMudar = !editando || (editando.status === "previsto" && !editando.nfse && !editando.boleto);
   const alterado = Boolean(
@@ -240,24 +241,59 @@ function FormularioReceber({ id, incluindo, alterando }: { id?: string; incluind
       <div className="flex flex-wrap items-start justify-between gap-3">
         <TituloPagina
           titulo={vendo ? "Título a receber" : alterando ? "Alterar conta a receber" : "Incluir conta a receber"}
-          descricao="Gerar NF emite a nota no valor cheio do serviço. Informe a quantidade, o valor e o vencimento de cada parcela; a soma fecha o valor da nota. Uma parcela abre um título. Várias parcelas, se o portal autorizar, abrem um título cada, todos com o mesmo número e o mesmo PDF. No título já criado ficam o boleto, o kit, o vencimento, o cancelamento e a baixa."
+          descricao="Gerar NF emite a nota no valor cheio do serviço. Informe a quantidade, o valor e o vencimento de cada parcela; a soma fecha o valor da nota. Uma parcela abre um título. Várias parcelas, se o portal autorizar, abrem um título cada, todos com o mesmo número e o mesmo PDF. No título já gravado, previsto ou faturado e sem NFS-e, Gerar NF fica habilitado na mesma tela."
         />
         <Button type="button" variant="outline" onClick={() => navigate("/contas")}>{vendo ? "Voltar para a lista" : "Cancelar"}</Button>
       </div>
       <AvisoConsulta erro={aberto.error ?? centros.error} />
-      {vendo && editando && (
+      {vendo && tituloExibido && (
         <Card>
           <CardContent className="space-y-2 py-4">
-            <div className="font-medium">{editando.descricao}</div>
+            <div className="font-medium">{tituloExibido.descricao}</div>
             <p className="text-sm text-muted-foreground">
-              {editando.clienteNome || "Sem cliente"} · {reais(editando.valor)} · vence {dataBr(editando.vencimento)}
+              {tituloExibido.clienteNome || "Sem cliente"} · {reais(tituloExibido.valor)} · vence {dataBr(tituloExibido.vencimento)}
             </p>
-            <Pill valor={editando.status} />
+            <Pill valor={tituloExibido.status} />
             {canEdit && (
               <div>
-                <Button type="button" variant="outline" onClick={() => navigate(`/contas/${editando.id}/editar`)}>Alterar</Button>
+                <Button type="button" variant="outline" onClick={() => navigate(`/contas/${tituloExibido.id}/editar`)}>Alterar</Button>
               </div>
             )}
+          </CardContent>
+        </Card>
+      )}
+      {canEdit && tituloExibido && podeEmitirNfse(tituloExibido) && (
+        <Card>
+          <CardContent className="space-y-2 py-4">
+            <h2 className="text-lg font-semibold">NFS-e</h2>
+            <p className="text-sm text-muted-foreground">
+              Gerar NF emite a nota neste título. Fica habilitado depois de gravar, enquanto o título está previsto ou faturado e ainda não tem NFS-e.
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={ocupadoNfse}
+              onClick={() => {
+                const titulo = tituloExibido;
+                setOcupadoNfse(true);
+                void executar(async () => {
+                  if (alterado) throw new DomainError("Salve o título antes de emitir a NFS-e.");
+                  await emitirNfNacional({
+                    tituloId: titulo.id,
+                    clienteId: titulo.clienteId ?? "",
+                    descricao: titulo.descricao,
+                    valor: centsToReais(titulo.valor).replace(".", ","),
+                    vencimento: titulo.vencimento,
+                    centroId: titulo.centroId ?? titulo.centroPadraoId ?? "",
+                    forma: titulo.formaRecebimento ?? "",
+                    banco: titulo.banco ?? "",
+                  });
+                  await recarregar();
+                }, "NFS-e autorizada neste título.").finally(() => setOcupadoNfse(false));
+              }}
+            >
+              Gerar NF
+            </Button>
           </CardContent>
         </Card>
       )}
@@ -471,25 +507,32 @@ function FormularioReceber({ id, incluindo, alterando }: { id?: string; incluind
                         centroId: form.centroId,
                       });
                       await recarregar();
-                    } else {
-                      await criarTituloAvulso({
-                        descricao: form.descricao,
-                        valor: form.valor,
-                        origem,
-                        clienteId: form.clienteId,
-                        forma: form.forma,
-                        numeroNf: form.numeroNf,
-                        tipoVencimento: form.tipoVencimento,
-                        prazoDias: form.prazoDias,
-                        quantidade: form.quantidade,
-                        vencimentos: form.vencimentos.slice(0, quantidade),
-                        primeiroVencimento: form.primeiroVencimento,
-                        banco: form.banco,
-                        centroId: form.centroId,
-                      });
+                      navigate("/contas");
+                      return;
+                    }
+                    const entrada = {
+                      descricao: form.descricao,
+                      valor: form.valor,
+                      origem,
+                      clienteId: form.clienteId,
+                      forma: form.forma,
+                      numeroNf: form.numeroNf,
+                      tipoVencimento: form.tipoVencimento,
+                      prazoDias: form.prazoDias,
+                      quantidade: form.quantidade,
+                      vencimentos: form.vencimentos.slice(0, quantidade),
+                      primeiroVencimento: form.primeiroVencimento,
+                      banco: form.banco,
+                      centroId: form.centroId,
+                    };
+                    const criado = await criarTituloAvulso(entrada);
+                    const primeiro = montarTitulosAvulsos(entrada).find((item) => item.parcela === 1);
+                    if (primeiro) {
+                      const clienteNome = (clientes.data ?? []).find((cliente) => cliente.id === form.clienteId)?.nome ?? "";
+                      qc.setQueryData(["erp", "titulos", "um", criado], tituloSalvoNaTela(criado, primeiro, clienteNome));
                     }
                     await recarregar();
-                    navigate("/contas");
+                    navigate(`/contas/${criado}`);
                   }, editando ? "Título atualizado" : "Título previsto criado")
                 }
               >
@@ -503,7 +546,7 @@ function FormularioReceber({ id, incluindo, alterando }: { id?: string; incluind
       )}
       {canEdit && !editando && (
         <p className="text-sm text-muted-foreground">
-          Preencha cliente, descrição, valor, vencimento e centro. Com uma parcela, Gerar NF emite a nota nesse valor e abre um título. Com várias, informe o valor e o vencimento de cada uma; a soma fecha o valor do serviço e a nota sai nesse total. Rejeição não cria título.
+          Preencha cliente, descrição, valor, vencimento e centro. Com uma parcela, Gerar NF emite a nota nesse valor e abre um título. Com várias, informe o valor e o vencimento de cada uma; a soma fecha o valor do serviço e a nota sai nesse total. Rejeição não cria título. Ao gravar, a tela fica neste título e Gerar NF entra habilitado.
         </p>
       )}
       {editando?.nfse && (
@@ -614,6 +657,40 @@ function FormularioReceber({ id, incluindo, alterando }: { id?: string; incluind
       {canEdit && editando && <BoletoTitulo titulo={editando} alterado={alterado} erroBoleto={erroBoleto} onMudou={recarregar} />}
     </div>
   );
+}
+
+function tituloSalvoNaTela(
+  id: string,
+  pronto: ReturnType<typeof montarTitulosAvulsos>[number],
+  clienteNome: string,
+): TituloItem {
+  return {
+    id,
+    descricao: pronto.descricao,
+    valor: pronto.valor,
+    vencimento: pronto.vencimento,
+    competencia: pronto.competencia,
+    status: "previsto",
+    valorRecebido: null,
+    dataRecebimento: null,
+    meio: null,
+    origem: pronto.origem,
+    clienteId: pronto.clienteId,
+    clienteNome,
+    formaRecebimento: pronto.forma,
+    numeroNf: pronto.numeroNf,
+    tipoVencimento: pronto.tipoVencimento,
+    prazoDias: pronto.prazoDias,
+    parcela: pronto.parcela,
+    quantidadeParcelas: pronto.quantidade,
+    propostaId: null,
+    contratoId: null,
+    banco: pronto.banco || null,
+    centroId: pronto.centroId,
+    centroPadraoId: null,
+    nfse: null,
+    boleto: null,
+  };
 }
 
 function limite(texto: string): number | null {

@@ -1325,14 +1325,15 @@ async function criarTituloAvulso(db: Banco, dados: Record<string, unknown>): Pro
       banco: titulo.banco,
       status: "previsto",
     })))
-    .select("id, centro_custo_id");
+    .select("id, parcela, centro_custo_id");
   exigirTitulos(error);
   if (!data?.[0]?.id) throw new DomainError("Não foi possível abrir o título.");
   if (data.some((linha) => !linha.centro_custo_id)) {
     await db.from("erp_contas_receber").delete().in("id", data.map((linha) => linha.id));
     throw new DomainError(MENSAGEM_TITULOS);
   }
-  return { id: String(data[0].id) };
+  const escolhido = data.find((linha) => Number(linha.parcela) === 1) ?? data[0];
+  return { id: String(escolhido.id) };
 }
 
 async function criarTitulo(db: Banco, dados: Record<string, unknown>): Promise<{ id?: string }> {

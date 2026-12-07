@@ -19,6 +19,7 @@ import {
   titulosDaNota,
   validarCancelamentoNfse,
   validarPedidoCancelamento,
+  podeEmitirNfse,
   validarPedidoNfse,
   type PedidoNfse,
   type TituloNascido,
@@ -143,6 +144,27 @@ export async function aplicarNota(
     await gravar.inserirNfse(linhaNfse(id, titulo));
   }
   return primeiro;
+}
+
+/** Grava a nota no título que já existe. Rejeição não chama o gravador. */
+export async function aplicarNotaNoTitulo(
+  gravar: {
+    preparar(row: Record<string, unknown>): Promise<void>;
+    faturar(id: string): Promise<void>;
+    inserirNfse(row: Record<string, unknown>): Promise<void>;
+  },
+  tituloId: string,
+  pedido: PedidoNfse,
+  status: number,
+  corpo: string,
+): Promise<string> {
+  const nota = lerNotaAutorizada(status, incorporarXml(corpo), pedido.descricao, pedido.valor);
+  const titulos = titulosDaNota(pedido, nota);
+  if (titulos.length !== 1) throw new DomainError("Este título já existe. A nota dele não se divide em outras parcelas.");
+  await gravar.preparar(linhaTitulo(titulos[0]));
+  await gravar.faturar(tituloId);
+  await gravar.inserirNfse(linhaNfse(tituloId, titulos[0]));
+  return tituloId;
 }
 
 function linhaTitulo(titulo: TituloNascido): Record<string, unknown> {
@@ -463,8 +485,10 @@ async function codigoTomador(cidade: string, uf: string, cep: string): Promise<s
 }
 
 export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, unknown>): Promise<{ id: string }> {
-  const clienteId = texto(dados, "clienteId").trim();
-  const centroId = texto(dados, "centroId").trim();
+  const tituloId = texto(dados, "tituloId").trim();
+  const salvo = tituloId ? await tituloSalvoParaNota(db, tituloId) : null;
+  const clienteId = salvo?.clienteId ?? texto(dados, "clienteId").trim();
+  const centroId = salvo?.centroId ?? texto(dados, "centroId").trim();
   const { data: cliente, error: clienteErro } = await db
     .from("clients")
     .select("id, name, document, email, logradouro, numero, bairro, cidade, uf, cep, complemento")
@@ -478,18 +502,18 @@ export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, un
   const prestador = configPrestador();
   const agora = new Date();
   const emitidoEm = instanteBrasil(agora);
-  const vencimento = texto(dados, "vencimento");
+  const vencimento = salvo?.vencimento ?? texto(dados, "vencimento");
   const cep = String(cliente.cep ?? "").replace(/\D/g, "");
   const pedido = validarPedidoNfse({
     clienteId,
-    descricao: texto(dados, "descricao"),
-    valor: texto(dados, "valor"),
+    descricao: salvo?.descricao ?? texto(dados, "descricao"),
+    valor: salvo?.valor ?? texto(dados, "valor"),
     vencimento,
-    parcelas: parcelasDoPedido(dados),
+    parcelas: salvo ? undefined : parcelasDoPedido(dados),
     competencia: emitidoEm.slice(0, 10),
     centroId,
-    forma: texto(dados, "forma"),
-    banco: texto(dados, "banco"),
+    forma: salvo?.forma ?? texto(dados, "forma"),
+    banco: salvo?.banco ?? texto(dados, "banco"),
     documento: String(cliente.document ?? ""),
     nome: String(cliente.name ?? ""),
     email: String(cliente.email ?? ""),
@@ -517,17 +541,79 @@ export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, un
   const enviado = gzipSync(Buffer.from(xml, "utf8")).toString("base64");
   const resposta = await postarSefin(prestador.base, prestador.certificado, prestador.chave, enviado);
   const corpo = incorporarXml(resposta.texto);
-  const id = await aplicarNota(gravador(db), pedido, resposta.status, corpo);
+  const id = salvo
+    ? await aplicarNotaNoTitulo(gravadorNoTitulo(db, salvo.id), salvo.id, pedido, resposta.status, corpo)
+    : await aplicarNota(gravador(db), pedido, resposta.status, corpo);
   try {
     const chaveNota = lerNotaAutorizada(resposta.status, corpo, pedido.descricao, pedido.valor).chave;
     await guardarPdf(db, id, chaveNota, prestador.certificado, prestador.chave, pedido.ambiente === 1, corpo);
   } catch (erro) {
     if (erro instanceof DomainError && /autorizada/.test(erro.message)) throw erro;
     const detalhe = erro instanceof DomainError ? erro.message : "O PDF não foi gravado.";
-    const aberto = pedido.parcelasNota.length > 1 ? "os títulos foram abertos" : "o título foi aberto";
+    const aberto = salvo ? "o título foi atualizado" : pedido.parcelasNota.length > 1 ? "os títulos foram abertos" : "o título foi aberto";
     throw new DomainError(`A nota foi autorizada e ${aberto}. ${detalhe}`);
   }
   return { id };
+}
+
+async function tituloSalvoParaNota(db: Banco, tituloId: string): Promise<{
+  id: string;
+  clienteId: string;
+  centroId: string;
+  descricao: string;
+  valor: string;
+  vencimento: string;
+  forma: string;
+  banco: string;
+}> {
+  if (!/^[0-9a-f-]{36}$/i.test(tituloId)) throw new DomainError("Título inválido.");
+  const { data, error } = await db
+    .from("erp_contas_receber")
+    .select("id, status, descricao, valor, vencimento, cliente_id, centro_custo_id, forma_recebimento, banco")
+    .eq("id", tituloId)
+    .maybeSingle();
+  if (error) throw new DomainError("Não foi possível ler o título.");
+  if (!data) throw new DomainError("Título não encontrado.");
+  const notas = await db.from("erp_nfse").select("status").eq("conta_receber_id", tituloId);
+  if (notas.error) throw new DomainError("Não foi possível ler a NFS-e do título.");
+  const informada = (notas.data ?? []).some((nota) => String(nota.status ?? "") === "informada");
+  if (!podeEmitirNfse({ id: String(data.id ?? ""), status: String(data.status ?? ""), nfse: informada ? { status: "informada" } : null })) {
+    throw new DomainError("Este título não pode emitir NFS-e.");
+  }
+  const vencimento = String(data.vencimento ?? "").slice(0, 10);
+  return {
+    id: tituloId,
+    clienteId: String(data.cliente_id ?? ""),
+    centroId: String(data.centro_custo_id ?? ""),
+    descricao: String(data.descricao ?? ""),
+    valor: reaisComVirgula(data.valor),
+    vencimento,
+    forma: String(data.forma_recebimento ?? ""),
+    banco: String(data.banco ?? ""),
+  };
+}
+
+function reaisComVirgula(valor: unknown): string {
+  const bruto = typeof valor === "number" ? valor : Number(String(valor ?? "").trim().replace(",", "."));
+  if (!Number.isFinite(bruto)) throw new DomainError("O valor do título precisa ser maior que zero.");
+  return centsToReais(Math.round(bruto * 100 + Math.sign(bruto) * 1e-6)).replace(".", ",");
+}
+
+function gravadorNoTitulo(db: Banco, tituloId: string): {
+  preparar(row: Record<string, unknown>): Promise<void>;
+  faturar(id: string): Promise<void>;
+  inserirNfse(row: Record<string, unknown>): Promise<void>;
+} {
+  const base = gravador(db);
+  return {
+    async preparar(row) {
+      const numero = typeof row.numero_nf === "string" ? row.numero_nf : "";
+      const { data, error } = await db.from("erp_contas_receber").update({ numero_nf: numero }).eq("id", tituloId).select("id");
+      if (error || !data?.[0]?.id) throw new DomainError("A nota foi autorizada, mas o número não foi gravado no título.");
+    },
+    faturar: (id) => base.faturar(id),
+    inserirNfse: (row) => base.inserirNfse(row),
+  };
 }
 
 function gravador(db: Banco): GravadorNfse {

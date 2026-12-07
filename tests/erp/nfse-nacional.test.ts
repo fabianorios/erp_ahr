@@ -20,13 +20,14 @@ import {
   lerNotaAutorizada,
   montarDps,
   montarEventoCancelamento,
+  podeEmitirNfse,
   tituloDaNota,
   titulosDaNota,
   validarBaseSefin,
   type PedidoCancelamentoNfse,
   type PedidoNfse,
 } from "../../src/services/erp/nfse-nacional.ts";
-import { abrirPfx, aplicarCancelamento, aplicarNota, assinarDps, assinarEvento, certificadoDaEmissao, certificadoDaGestao, cookiesSessao, deveSeguirRedirecionamentoDanfse, enderecoDanfse, enderecoLoginDanfse, falhaPdfDanfse, hrefImpressaoNfse, incorporarXml, pdfDaPaginaNfse, pdfDanfse } from "../../server/nfse-nacional.ts";
+import { abrirPfx, aplicarCancelamento, aplicarNota, aplicarNotaNoTitulo, assinarDps, assinarEvento, certificadoDaEmissao, certificadoDaGestao, cookiesSessao, deveSeguirRedirecionamentoDanfse, enderecoDanfse, enderecoLoginDanfse, falhaPdfDanfse, hrefImpressaoNfse, incorporarXml, pdfDaPaginaNfse, pdfDanfse } from "../../server/nfse-nacional.ts";
 
 const CLIENTE = "11111111-1111-4111-8111-111111111111";
 const CENTRO = "22222222-2222-4222-8222-222222222222";
@@ -149,6 +150,43 @@ describe("emissão no Emissor Nacional", () => {
     assert.equal(titulo.origem, "Emissor Nacional");
     assert.equal(titulo.numeroNf, "321");
     assert.equal(titulo.valorCents, 16900);
+  });
+
+  it("habilita Gerar NF no título previsto recém-gravado e grava a nota nele", async () => {
+    const id = "33333333-3333-4333-8333-333333333333";
+    assert.equal(podeEmitirNfse({ id, status: "previsto", nfse: null }), true);
+    assert.equal(podeEmitirNfse({ id, status: "faturado", nfse: null }), true);
+    assert.equal(podeEmitirNfse({ id: "", status: "previsto", nfse: null }), false);
+    assert.equal(podeEmitirNfse(null), false);
+    assert.equal(podeEmitirNfse({ id, status: "cancelado", nfse: null }), false);
+    assert.equal(podeEmitirNfse({ id, status: "recebido", nfse: null }), false);
+    assert.equal(podeEmitirNfse({ id, status: "previsto", nfse: { status: "informada" } }), false);
+    assert.equal(podeEmitirNfse({ id, status: "previsto", nfse: { status: "cancelada" } }), true);
+
+    const chamadas: string[] = [];
+    const gravar = {
+      async preparar(row: Record<string, unknown>) {
+        chamadas.push(`preparar:${row.numero_nf}`);
+      },
+      async faturar(tituloId: string) {
+        chamadas.push(`faturar:${tituloId}`);
+      },
+      async inserirNfse(row: Record<string, unknown>) {
+        chamadas.push(`nfse:${row.conta_receber_id}:${row.numero}`);
+      },
+    };
+    const corpo = JSON.stringify({
+      chaveAcesso: CHAVE,
+      nfseXmlGZipB64: gzipSync(Buffer.from(xmlNota())).toString("base64"),
+    });
+    await assert.rejects(
+      () => aplicarNotaNoTitulo(gravar, id, pedido(), 400, JSON.stringify({ erros: [{ Codigo: "E001", Descricao: "DPS inválida" }] })),
+      /recusou a nota/,
+    );
+    assert.deepEqual(chamadas, []);
+    const gravado = await aplicarNotaNoTitulo(gravar, id, pedido(), 201, corpo);
+    assert.equal(gravado, id);
+    assert.deepEqual(chamadas, [`preparar:321`, `faturar:${id}`, `nfse:${id}:321`]);
   });
 
   it("abre o PFX com a senha e não devolve a senha no erro", () => {

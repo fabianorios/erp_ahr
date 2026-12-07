@@ -973,9 +973,11 @@ export async function criarTituloAvulso(input: {
   primeiroVencimento: string;
   banco: string;
   centroId: string;
-}): Promise<void> {
+}): Promise<string> {
   montarTitulosAvulsos(input);
-  await escrever("titulo.avulso", input);
+  const corpo = await escrever("titulo.avulso", input);
+  if (!corpo.id) throw new DomainError("O título foi gravado, mas o identificador não voltou.");
+  return corpo.id;
 }
 
 export async function faturar(titulo: TituloItem): Promise<void> {
@@ -1022,6 +1024,7 @@ export async function buscarPdfNfse(tituloId: string): Promise<void> {
 }
 
 export async function emitirNfNacional(input: {
+  tituloId?: string;
   clienteId: string;
   descricao: string;
   valor: string;

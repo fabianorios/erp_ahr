@@ -484,3 +484,15 @@ export function titulosDaNota(pedido: PedidoNfse, nota: NotaAutorizada): TituloN
 export function tituloDaNota(pedido: PedidoNfse, nota: NotaAutorizada): TituloNascido {
   return titulosDaNota(pedido, nota)[0];
 }
+
+/** Título já gravado, previsto ou faturado, sem NFS-e informada. Sem id, fica indisponível. */
+export function podeEmitirNfse(titulo: {
+  id?: string | null;
+  status?: string | null;
+  nfse?: { status?: string | null } | null;
+} | null | undefined): boolean {
+  const id = titulo?.id?.trim() ?? "";
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return false;
+  if (titulo?.status !== "previsto" && titulo?.status !== "faturado") return false;
+  return titulo?.nfse?.status !== "informada";
+}
