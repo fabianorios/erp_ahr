@@ -11,7 +11,9 @@ export function CentrosPage() {
   const { canEdit } = useAuth();
   const qc = useQueryClient();
   const [nome, setNome] = useState("");
+  const [codigo, setCodigo] = useState("");
   const [nomes, setNomes] = useState<Record<string, string>>({});
+  const [codigos, setCodigos] = useState<Record<string, string>>({});
   const centros = useQuery({ queryKey: ["erp", "centros"], queryFn: listarCentros });
 
   const recarregar = () => qc.invalidateQueries({ queryKey: ["erp", "centros"] });
@@ -31,11 +33,17 @@ export function CentrosPage() {
                 <Input value={nome} onChange={(e) => setNome(e.target.value)} placeholder="Comercial" />
               </Campo>
             </div>
+            <div className="w-full sm:w-28">
+              <Campo label="Código">
+                <Input value={codigo} onChange={(e) => setCodigo(e.target.value)} placeholder="ADM" />
+              </Campo>
+            </div>
             <Button
               onClick={() =>
                 executar(async () => {
-                  await criarCentroIndireto(nome);
+                  await criarCentroIndireto(nome, codigo);
                   setNome("");
+                  setCodigo("");
                   await recarregar();
                 }, "Centro indireto criado")
               }
@@ -50,7 +58,7 @@ export function CentrosPage() {
           <Card key={centro.id}>
             <CardContent className="py-4 flex items-center justify-between gap-3">
               <div>
-                <div className="font-medium">{centro.nome}</div>
+                <div className="font-medium">{centro.codigo ? `${centro.codigo} — ${centro.nome}` : centro.nome}</div>
                 <div className="mt-1 flex gap-2">
                   <Pill valor={centro.tipo} />
                   <Pill valor={centro.ativo ? "ativo" : "inativo"} />
@@ -60,13 +68,21 @@ export function CentrosPage() {
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   {centro.tipo !== "financeiro" && (
                     <Input
+                      className="w-24"
+                      value={codigos[centro.id] ?? centro.codigo}
+                      placeholder="Código"
+                      onChange={(evento) => setCodigos({ ...codigos, [centro.id]: evento.target.value })}
+                    />
+                  )}
+                  {centro.tipo !== "financeiro" && (
+                    <Input
                       className="w-40"
                       value={nomes[centro.id] ?? centro.nome}
                       onChange={(evento) => setNomes({ ...nomes, [centro.id]: evento.target.value })}
                     />
                   )}
                   {centro.tipo !== "financeiro" && (
-                    <Button variant="outline" onClick={() => executar(async () => { await renomearCentro(centro.id, nomes[centro.id] ?? centro.nome); await recarregar(); }, "Centro atualizado")}>Salvar</Button>
+                    <Button variant="outline" onClick={() => executar(async () => { await renomearCentro(centro.id, nomes[centro.id] ?? centro.nome, codigos[centro.id] ?? centro.codigo); await recarregar(); }, "Centro atualizado")}>Salvar</Button>
                   )}
                   {centro.tipo !== "financeiro" && (
                     <Button

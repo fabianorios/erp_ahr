@@ -96,6 +96,19 @@ export function mascaraDocumento(valor: string): string {
   return d.length > 11 ? mascaraCnpj(d) : mascaraCpf(d);
 }
 
+export const MENSAGEM_PESSOAS = "Falta o cadastro único de pessoas. Cole sql/pessoas.sql no projeto do ERP.";
+export const MENSAGEM_RATEIO_PESSOAL = "Falta guardar o nome e o código do centro no rateio. Cole sql/pessoal-rateio.sql no projeto do ERP.";
+
+export function estruturaPessoasAusente(message: string): boolean {
+  const falta = /schema cache|could not find|does not exist|42703|PGRST200|PGRST204/i.test(message);
+  return falta && /pessoa_id|\bcolaborador\b|erp_colaboradores/i.test(message);
+}
+
+export function rateioPessoalAusente(message: string): boolean {
+  const falta = /schema cache|could not find|does not exist|42703|PGRST204/i.test(message);
+  return falta && /centro_nome|centro_codigo/i.test(message);
+}
+
 export function percentToBp(value: string | number): number {
   const raw = typeof value === "number" ? value.toFixed(2) : value.trim().replace(",", ".");
   if (!/^\d+(\.\d{1,2})?$/.test(raw)) throw new DomainError("Percentual inválido.");
@@ -105,6 +118,23 @@ export function percentToBp(value: string | number): number {
 
 export function formatPercentBp(bp: number): string {
   return `${Math.trunc(bp / 100)},${String(Math.abs(bp) % 100).padStart(2, "0")}%`;
+}
+
+/** Percentual em texto com duas casas, para gravar sem erro de ponto flutuante. */
+export function bpParaPercentual(bp: number): string {
+  const abs = Math.abs(Math.trunc(bp));
+  const texto = `${Math.trunc(abs / 100)}.${String(abs % 100).padStart(2, "0")}`;
+  return bp < 0 ? `-${texto}` : texto;
+}
+
+export function somaPercentuaisBp(percentuais: string[]): number {
+  return percentuais.reduce((soma, valor) => soma + percentToBp(valor), 0);
+}
+
+/** 33,33 + 33,33 + 33,34 fecha. 33,33 três vezes fica em 99,99 e não fecha. */
+export function rateioFechaEm100(percentuais: string[]): boolean {
+  if (percentuais.length === 0) return false;
+  return somaPercentuaisBp(percentuais) === 10000;
 }
 
 /** Valor do centro = total × percentual, arredondado na segunda casa. */
@@ -346,6 +376,20 @@ export function validarCentroIndireto(nome: string): string {
   const limpo = nome.trim();
   if (!limpo) throw new DomainError("Informe o nome do centro.");
   return limpo;
+}
+
+export function validarCodigoCentro(codigo: string): string | null {
+  const limpo = codigo.trim();
+  if (!limpo) return null;
+  if (limpo.length > 20) throw new DomainError("O código do centro precisa ser curto.");
+  return limpo;
+}
+
+export function rotuloCentroCusto(codigo: string | null | undefined, nome: string | null | undefined): string {
+  const cod = (codigo ?? "").trim();
+  const nomeLimpo = (nome ?? "").trim();
+  if (cod && nomeLimpo) return `${cod} — ${nomeLimpo}`;
+  return nomeLimpo || cod;
 }
 
 export function validarDespesa(input: {
@@ -610,29 +654,46 @@ export function assertCustoEditavel(status: CustoStatus): void {
   if (status === "fechado") throw new DomainError("Custo de pessoal fechado não pode ser alterado.");
 }
 
-export function fecharRateio(
-  linhas: { centroId: string; tipoCentro: CentroTipo; percentual: string }[],
+export type LinhaRateioEntrada = {
+  centroId: string;
+  tipoCentro: CentroTipo;
+  percentual: string;
+  ativo?: boolean;
+};
+
+export function validarRateio(
+  linhas: LinhaRateioEntrada[],
   total: Cents,
+  fechar: boolean,
 ): { centroId: string; percentualBp: number; valor: Cents }[] {
-  if (linhas.length === 0) throw new DomainError("Informe o rateio antes de fechar.");
+  if (fechar && linhas.length === 0) throw new DomainError("Informe o rateio antes de fechar.");
   const vistos = new Set<string>();
   let soma = 0;
   const parsed = linhas.map((linha) => {
     if (!linha.centroId || (linha.tipoCentro !== "contrato" && linha.tipoCentro !== "indireto")) {
       throw new DomainError("O rateio só aceita centro de contrato ou indireto.");
     }
+    if (linha.ativo === false) throw new DomainError("O rateio só aceita centro ativo.");
     if (vistos.has(linha.centroId)) throw new DomainError("Cada centro entra uma vez no rateio.");
     vistos.add(linha.centroId);
     const percentualBp = percentToBp(linha.percentual);
     if (percentualBp <= 0) throw new DomainError("Percentual do rateio precisa ser maior que zero.");
+    if (percentualBp > 10000) throw new DomainError("Percentual do rateio não passa de 100.");
     soma += percentualBp;
     return { centroId: linha.centroId, percentualBp };
   });
-  if (soma !== 10000) throw new DomainError("O rateio só fecha quando a soma dos percentuais é 100.");
+  if (fechar && soma !== 10000) throw new DomainError("O rateio só fecha quando a soma dos percentuais é 100.");
   return parsed.map((linha) => ({
     ...linha,
     valor: valorRateado(total, linha.percentualBp),
   }));
+}
+
+export function fecharRateio(
+  linhas: LinhaRateioEntrada[],
+  total: Cents,
+): { centroId: string; percentualBp: number; valor: Cents }[] {
+  return validarRateio(linhas, total, true);
 }
 
 export type TextosProposta = {

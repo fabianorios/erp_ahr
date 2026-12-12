@@ -12,6 +12,7 @@ import {
   comporMargem,
   despesaFinanceiraDoPeriodo,
   editarTituloPrevisto,
+  estruturaPessoasAusente,
   fecharRateio,
   faturarTitulo,
   filtrarPeriodo,
@@ -48,15 +49,20 @@ import {
   validadeNoDocumento,
   validadeNoFormulario,
   validarProposta,
+  rateioFechaEm100,
+  rateioPessoalAusente,
   reaisToCents,
   receitaJurosDoPeriodo,
+  rotuloCentroCusto,
   registrarBoleto,
   registrarNfse,
   somarFluxo,
   totaisDoMes,
   transicionarProposta,
+  validarCusto,
   validarDespesa,
   validarDocumento,
+  validarRateio,
   validarRecorrenciaPagar,
   parcelasComPrazo,
   parcelasSemPrazoAte,
@@ -351,8 +357,8 @@ describe("pessoal", () => {
   it("só fecha o rateio em 100 e calcula o custo do centro", () => {
     const fechado = fecharRateio(
       [
-        { centroId: "c1", tipoCentro: "contrato", percentual: "70" },
-        { centroId: "adm", tipoCentro: "indireto", percentual: "30,00" },
+        { centroId: "c1", tipoCentro: "contrato", percentual: "70", ativo: true },
+        { centroId: "adm", tipoCentro: "indireto", percentual: "30,00", ativo: true },
       ],
       100000,
     );
@@ -361,6 +367,18 @@ describe("pessoal", () => {
       [70000, 30000],
     );
     assert.equal(valorRateado(1000, 3333), 333);
+    const terco = fecharRateio(
+      [
+        { centroId: "c1", tipoCentro: "contrato", percentual: "33,33", ativo: true },
+        { centroId: "adm", tipoCentro: "indireto", percentual: "33.33", ativo: true },
+        { centroId: "com", tipoCentro: "indireto", percentual: "33,34", ativo: true },
+      ],
+      100000,
+    );
+    assert.equal(terco.reduce((soma, linha) => soma + linha.percentualBp, 0), 10000);
+    assert.equal(rateioFechaEm100(["33,33", "33,33", "33,34"]), true);
+    assert.equal(rateioFechaEm100(["33,33", "33,33", "33,33"]), false);
+    assert.equal(rateioFechaEm100(["50", "40"]), false);
     assert.throws(
       () =>
         fecharRateio(
@@ -377,6 +395,40 @@ describe("pessoal", () => {
       () => fecharRateio([{ centroId: "fin", tipoCentro: "financeiro", percentual: "100" }], 1000),
       /contrato ou indireto/,
     );
+    const rascunho = validarRateio(
+      [{ centroId: "c1", tipoCentro: "contrato", percentual: "40", ativo: true }],
+      1000,
+      false,
+    );
+    assert.equal(rascunho[0]?.percentualBp, 4000);
+    assert.throws(
+      () => validarRateio([{ centroId: "c1", tipoCentro: "indireto", percentual: "0", ativo: true }], 1000, false),
+      /maior que zero/,
+    );
+    assert.throws(
+      () =>
+        validarRateio(
+          [
+            { centroId: "c1", tipoCentro: "contrato", percentual: "10", ativo: true },
+            { centroId: "c1", tipoCentro: "contrato", percentual: "20", ativo: true },
+          ],
+          1000,
+          false,
+        ),
+      /uma vez/,
+    );
+    assert.throws(
+      () => validarRateio([{ centroId: "adm", tipoCentro: "indireto", percentual: "10", ativo: false }], 1000, false),
+      /ativo/,
+    );
+    assert.throws(
+      () => validarCusto({ salario: "-1,00", encargos: "0", beneficios: "0", competencia: "2026-03" }),
+      /negativ/,
+    );
+    assert.equal(rotuloCentroCusto("ADM", "Administrativo"), "ADM — Administrativo");
+    assert.equal(rotuloCentroCusto("", "Administrativo"), "Administrativo");
+    assert.equal(estruturaPessoasAusente("Could not find the 'pessoa_id' column of 'erp_colaboradores' in the schema cache"), true);
+    assert.equal(rateioPessoalAusente("Could not find the 'centro_nome' column of 'erp_rateios' in the schema cache"), true);
   });
 });
 

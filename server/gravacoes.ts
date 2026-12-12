@@ -17,15 +17,18 @@ import {
   editarTituloPrevisto,
   encerrarContrato,
   faturarTitulo,
-  fecharRateio,
+  bpParaPercentual,
+  estruturaPessoasAusente,
+  MENSAGEM_PESSOAS,
+  MENSAGEM_RATEIO_PESSOAL,
   mudarBoleto,
   normalizarPessoa,
   novaVersao,
   novoTitulo,
   pagarBoleto,
   pagarDespesa,
-  percentToBp,
   podeCancelarTitulo,
+  rateioPessoalAusente,
   podeExcluirTitulo,
   proximoNumero,
   reaisToCents,
@@ -34,7 +37,9 @@ import {
   emailRevisaoProposta,
   transicionarProposta,
   validarCentroIndireto,
+  validarCodigoCentro,
   validarCusto,
+  validarRateio,
   validarDespesa,
   validarRecorrenciaPagar,
   parcelasComPrazo,
@@ -266,8 +271,6 @@ type ClienteLista = {
   colaborador: boolean;
 };
 
-const MENSAGEM_PESSOAS = "Falta o cadastro único de pessoas. Cole sql/pessoas.sql no projeto do ERP.";
-
 function pessoasAusentes(error: { message: string; code?: string } | null): boolean {
   if (!error) return false;
   const texto = error.message;
@@ -462,20 +465,43 @@ async function excluirCliente(db: Banco, dados: Record<string, unknown>): Promis
   return { id };
 }
 
+function codigoCentroAusente(error: { message: string; code?: string } | null): boolean {
+  if (!error) return false;
+  if (rateioPessoalAusente(error.message)) return false;
+  const falta = error.code === "42703" || error.code === "PGRST204" || /schema cache|could not find|does not exist/i.test(error.message);
+  return falta && /\bcodigo\b/i.test(error.message);
+}
+
+async function gravarCodigoCentro(db: Banco, id: string, codigo: string | null): Promise<void> {
+  if (!codigo) return;
+  const { error } = await db.from("erp_centros_custo").update({ codigo }).eq("id", id);
+  if (codigoCentroAusente(error)) throw new DomainError(MENSAGEM_RATEIO_PESSOAL);
+  falhar(error);
+}
+
 async function criarCentro(db: Banco, dados: Record<string, unknown>): Promise<{ id?: string }> {
   const nome = validarCentroIndireto(texto(dados, "nome"));
+  const codigo = validarCodigoCentro(texto(dados, "codigo"));
   const { data, error } = await db.from("erp_centros_custo").insert({ nome, tipo: "indireto", ativo: true }).select("id");
   falhar(error);
-  if (!data?.[0]?.id) throw new DomainError("Não foi possível criar o centro.");
-  return { id: String(data[0].id) };
+  const id = data?.[0]?.id ? String(data[0].id) : "";
+  if (!id) throw new DomainError("Não foi possível criar o centro.");
+  await gravarCodigoCentro(db, id, codigo);
+  return { id };
 }
 
 async function renomearCentro(db: Banco, dados: Record<string, unknown>): Promise<{ id?: string }> {
   const id = idDe(dados.id, "Centro");
   const nome = validarCentroIndireto(texto(dados, "nome"));
+  const codigo = validarCodigoCentro(texto(dados, "codigo"));
   const { data, error } = await db.from("erp_centros_custo").update({ nome }).eq("id", id).select("id");
   falhar(error);
   if (!data?.length) throw new DomainError("Centro não encontrado.");
+  if (codigo) await gravarCodigoCentro(db, id, codigo);
+  else if (texto(dados, "codigo").trim() === "" && "codigo" in dados) {
+    const limpeza = await db.from("erp_centros_custo").update({ codigo: null }).eq("id", id);
+    if (!codigoCentroAusente(limpeza.error)) falhar(limpeza.error);
+  }
   return { id };
 }
 
@@ -821,13 +847,31 @@ async function excluirColaborador(db: Banco, dados: Record<string, unknown>): Pr
   return { id };
 }
 
+async function exigirPessoaColaborador(db: Banco, colaboradorId: string): Promise<void> {
+  const { data, error } = await db
+    .from("erp_colaboradores")
+    .select("id, pessoa_id, clients!erp_colaboradores_pessoa_id_fkey(colaborador)")
+    .eq("id", colaboradorId)
+    .maybeSingle();
+  if (error) {
+    if (estruturaPessoasAusente(error.message) || pessoasAusentes(error)) throw new DomainError(MENSAGEM_PESSOAS);
+    falhar(error);
+  }
+  const pessoa = data?.clients;
+  const marcado = Array.isArray(pessoa) ? pessoa[0]?.colaborador === true : pessoa?.colaborador === true;
+  if (!data?.pessoa_id || !marcado) throw new DomainError("Escolha uma pessoa marcada como colaborador em Pessoas.");
+}
+
 async function salvarCusto(db: Banco, dados: Record<string, unknown>): Promise<{ id?: string }> {
   const id = dados.id == null || dados.id === "" ? null : idDe(dados.id, "Custo");
   if (id) {
-    const { data: atual, error: leitura } = await db.from("erp_custos_pessoal").select("status").eq("id", id).maybeSingle();
+    const { data: atual, error: leitura } = await db.from("erp_custos_pessoal").select("status, colaborador_id").eq("id", id).maybeSingle();
     falhar(leitura);
     if (!atual) throw new DomainError("Custo não encontrado.");
     assertCustoEditavel(atual.status);
+    if (String(atual.colaborador_id) !== idDe(dados.colaboradorId, "Colaborador")) {
+      throw new DomainError("Escolha a pessoa deste custo.");
+    }
   }
   const custo = validarCusto({
     salario: texto(dados, "salario"),
@@ -835,12 +879,15 @@ async function salvarCusto(db: Banco, dados: Record<string, unknown>): Promise<{
     beneficios: texto(dados, "beneficios"),
     competencia: texto(dados, "competencia"),
   });
+  const colaboradorId = idDe(dados.colaboradorId, "Colaborador");
+  await exigirPessoaColaborador(db, colaboradorId);
   if (id) {
     const { data, error } = await db
       .from("erp_custos_pessoal")
       .update({ salario: dinheiro(custo.salario), encargos: dinheiro(custo.encargos), beneficios: dinheiro(custo.beneficios) })
       .eq("id", id)
       .select("id");
+    if (error?.code === "23505") throw new DomainError("Já existe um custo desta pessoa nesta competência.");
     falhar(error);
     if (!data?.length) throw new DomainError("Custo não encontrado.");
     return { id };
@@ -848,7 +895,7 @@ async function salvarCusto(db: Banco, dados: Record<string, unknown>): Promise<{
   const { data, error } = await db
     .from("erp_custos_pessoal")
     .insert({
-      colaborador_id: idDe(dados.colaboradorId, "Colaborador"),
+      colaborador_id: colaboradorId,
       competencia: custo.competencia,
       salario: dinheiro(custo.salario),
       encargos: dinheiro(custo.encargos),
@@ -856,9 +903,31 @@ async function salvarCusto(db: Banco, dados: Record<string, unknown>): Promise<{
       status: "rascunho",
     })
     .select("id");
+  if (error?.code === "23505") throw new DomainError("Já existe um custo desta pessoa nesta competência.");
   falhar(error);
   if (!data?.[0]?.id) throw new DomainError("Não foi possível gravar o custo.");
   return { id: String(data[0].id) };
+}
+
+async function centrosDoRateio(db: Banco, ids: string[]): Promise<Map<string, { nome: string; tipo: CentroTipo; ativo: boolean; codigo: string }>> {
+  const mapa = new Map<string, { nome: string; tipo: CentroTipo; ativo: boolean; codigo: string }>();
+  if (!ids.length) return mapa;
+  const comCodigo = await db.from("erp_centros_custo").select("id, nome, tipo, ativo, codigo").in("id", ids);
+  const leitura = codigoCentroAusente(comCodigo.error)
+    ? await db.from("erp_centros_custo").select("id, nome, tipo, ativo").in("id", ids)
+    : comCodigo;
+  if (!codigoCentroAusente(comCodigo.error)) falhar(comCodigo.error);
+  else falhar(leitura.error);
+  for (const centro of leitura.data ?? []) {
+    const tipo = centro.tipo as CentroTipo;
+    mapa.set(String(centro.id), {
+      nome: String(centro.nome ?? ""),
+      tipo,
+      ativo: centro.ativo === true,
+      codigo: typeof centro.codigo === "string" ? centro.codigo : "",
+    });
+  }
+  return mapa;
 }
 
 async function salvarRateio(db: Banco, dados: Record<string, unknown>): Promise<{ id?: string }> {
@@ -868,24 +937,35 @@ async function salvarRateio(db: Banco, dados: Record<string, unknown>): Promise<
   if (!atual) throw new DomainError("Custo não encontrado.");
   assertCustoEditavel(atual.status);
   const linhasBrutas = Array.isArray(dados.linhas) ? dados.linhas : [];
-  const linhas = linhasBrutas.map((linha) => {
+  const pedidos = linhasBrutas.map((linha) => {
     const item = dadosDe(linha);
-    const tipoCentro = texto(item, "tipoCentro") as CentroTipo;
-    return { centroId: texto(item, "centroId"), tipoCentro, percentual: texto(item, "percentual") };
+    return { centroId: texto(item, "centroId"), percentual: texto(item, "percentual") };
+  });
+  const centros = await centrosDoRateio(db, [...new Set(pedidos.map((linha) => linha.centroId).filter(Boolean))]);
+  const linhas = pedidos.map((linha) => {
+    const centro = centros.get(linha.centroId);
+    if (!centro) throw new DomainError("Centro de custo não encontrado.");
+    return { centroId: linha.centroId, tipoCentro: centro.tipo, percentual: linha.percentual, ativo: centro.ativo, nome: centro.nome, codigo: centro.codigo };
   });
   const total = reaisToCents(atual.salario) + reaisToCents(atual.encargos) + reaisToCents(atual.beneficios);
-  if (dados.fechar === true) fecharRateio(linhas, total);
-  else if (linhas.some((linha) => linha.tipoCentro === "financeiro" || !linha.centroId)) {
-    throw new DomainError("O rateio só aceita centro de contrato ou indireto.");
-  }
+  const conferidas = validarRateio(linhas, total, dados.fechar === true);
   const { error } = await db.rpc("erp_substituir_rateio", {
     p_custo_id: custoId,
-    p_linhas: linhas.map((linha) => ({
+    p_linhas: conferidas.map((linha) => ({
       centro_custo_id: linha.centroId,
-      percentual: Number(centsToReais(percentToBp(linha.percentual || "0"))),
+      percentual: bpParaPercentual(linha.percentualBp),
     })),
   });
   falhar(error);
+  for (const linha of linhas) {
+    const { error: snap } = await db
+      .from("erp_rateios")
+      .update({ centro_nome: linha.nome, centro_codigo: linha.codigo || null })
+      .eq("custo_pessoal_id", custoId)
+      .eq("centro_custo_id", linha.centroId);
+    if (snap && rateioPessoalAusente(snap.message)) throw new DomainError(MENSAGEM_RATEIO_PESSOAL);
+    falhar(snap);
+  }
   if (dados.fechar === true) {
     const { error: fecha } = await db.from("erp_custos_pessoal").update({ status: "fechado" }).eq("id", custoId);
     falhar(fecha);

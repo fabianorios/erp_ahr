@@ -14,6 +14,9 @@ import {
   type TituloStatus,
   assertCustoEditavel,
   assertPodeAceitar,
+  estruturaPessoasAusente,
+  MENSAGEM_PESSOAS,
+  rateioPessoalAusente,
   assertPropostaEditavel,
   assertVigencia,
   baixaManual,
@@ -24,7 +27,6 @@ import {
   editarTituloPrevisto,
   encerrarContrato,
   faturarTitulo,
-  fecharRateio,
   filtrarPeriodo,
   montarFluxo,
   mudarBoleto,
@@ -41,7 +43,9 @@ import {
   normalizarPessoa,
   somarFluxo,
   validarCentroIndireto,
+  validarCodigoCentro,
   validarCusto,
+  validarRateio,
   validarDespesa,
   validarRecorrenciaPagar,
   adicionaisDeJson,
@@ -145,27 +149,28 @@ function percentualTexto(value: unknown): string {
   return `${Math.trunc(bp / 100)},${String(Math.abs(bp) % 100).padStart(2, "0")}`;
 }
 
-export type Centro = { id: string; nome: string; tipo: CentroTipo; contratoId: string | null; ativo: boolean };
+export type Centro = { id: string; nome: string; codigo: string; tipo: CentroTipo; contratoId: string | null; ativo: boolean };
 
 export async function listarCentros(): Promise<Centro[]> {
   const data = await ler<any>(banco().from("erp_centros_custo").select("*").order("nome"));
   return data.map((row) => ({
     id: row.id,
     nome: row.nome,
+    codigo: typeof row.codigo === "string" ? row.codigo : "",
     tipo: row.tipo,
     contratoId: row.contrato_id,
     ativo: row.ativo,
   }));
 }
 
-export async function criarCentroIndireto(nome: string): Promise<void> {
+export async function criarCentroIndireto(nome: string, codigo = ""): Promise<void> {
   validarCentroIndireto(nome);
-  await escrever("centro.criar", { nome });
+  await escrever("centro.criar", { nome, codigo: validarCodigoCentro(codigo) ?? "" });
 }
 
-export async function renomearCentro(id: string, nome: string): Promise<void> {
+export async function renomearCentro(id: string, nome: string, codigo = ""): Promise<void> {
   validarCentroIndireto(nome);
-  await escrever("centro.renomear", { id, nome });
+  await escrever("centro.renomear", { id, nome, codigo: validarCodigoCentro(codigo) ?? "" });
 }
 
 export async function alternarCentro(centro: Centro, ativo: boolean): Promise<void> {
@@ -443,8 +448,23 @@ export async function encerrarRecorrencia(id: string): Promise<string> {
 export type Colaborador = { id: string; nome: string; ativo: boolean };
 
 export async function listarColaboradores(): Promise<Colaborador[]> {
-  const data = await ler<any>(banco().from("erp_colaboradores").select("*").order("nome"));
-  return data.map((row) => ({ id: row.id, nome: row.nome, ativo: row.ativo }));
+  const { data, error } = await banco()
+    .from("erp_colaboradores")
+    .select("id, nome, ativo, pessoa_id, clients!erp_colaboradores_pessoa_id_fkey(name, colaborador)")
+    .order("nome");
+  if (error) {
+    if (estruturaPessoasAusente(error.message)) throw new DomainError(MENSAGEM_PESSOAS);
+    falha(error);
+  }
+  return (data ?? [])
+    .filter((row: any) => {
+      const pessoa = um<{ name?: string; colaborador?: boolean }>(row.clients);
+      return Boolean(row.pessoa_id) && pessoa?.colaborador === true;
+    })
+    .map((row: any) => {
+      const pessoa = um<{ name?: string }>(row.clients);
+      return { id: row.id as string, nome: pessoa?.name || String(row.nome ?? ""), ativo: row.ativo !== false };
+    });
 }
 
 export async function criarColaborador(nome: string): Promise<void> {
@@ -465,6 +485,8 @@ export async function excluirColaborador(id: string): Promise<void> {
   await escrever("colaborador.excluir", { id });
 }
 
+export type LinhaCusto = { centroId: string; percentual: string; centroNome: string; centroCodigo: string };
+
 export type CustoDetalhe = {
   id: string;
   salario: Cents;
@@ -472,28 +494,41 @@ export type CustoDetalhe = {
   beneficios: Cents;
   total: Cents;
   status: CustoStatus;
-  linhas: { centroId: string; percentual: string }[];
+  linhas: LinhaCusto[];
 };
+
+function linhasDoCusto(row: any): LinhaCusto[] {
+  return (Array.isArray(row.erp_rateios) ? row.erp_rateios : []).map((linha: any) => ({
+    centroId: linha.centro_custo_id as string,
+    percentual: percentualTexto(linha.percentual),
+    centroNome: typeof linha.centro_nome === "string" ? linha.centro_nome : "",
+    centroCodigo: typeof linha.centro_codigo === "string" ? linha.centro_codigo : "",
+  }));
+}
 
 export async function obterCusto(colaboradorId: string, competencia: string): Promise<CustoDetalhe | null> {
   const mes = validarCusto({ salario: "0", encargos: "0", beneficios: "0", competencia }).competencia;
-  const data = await ler<any>(
-    banco()
-      .from("erp_custos_pessoal")
-      .select("*, erp_rateios(centro_custo_id, percentual)")
-      .eq("colaborador_id", colaboradorId)
-      .eq("competencia", mes),
-  );
-  const row = data[0];
+  const consulta = (rateio: string) =>
+    banco().from("erp_custos_pessoal").select(`*, ${rateio}`).eq("colaborador_id", colaboradorId).eq("competencia", mes);
+  let resposta = await consulta("erp_rateios(centro_custo_id, percentual, centro_nome, centro_codigo)");
+  if (resposta.error && rateioPessoalAusente(resposta.error.message)) {
+    resposta = await consulta("erp_rateios(centro_custo_id, percentual)");
+  }
+  falha(resposta.error);
+  const row = (resposta.data ?? [])[0];
   if (!row) return null;
   const salario = cents(row.salario);
   const encargos = cents(row.encargos);
   const beneficios = cents(row.beneficios);
-  const linhas = (Array.isArray(row.erp_rateios) ? row.erp_rateios : []).map((linha: any) => ({
-    centroId: linha.centro_custo_id as string,
-    percentual: percentualTexto(linha.percentual),
-  }));
-  return { id: row.id, salario, encargos, beneficios, total: salario + encargos + beneficios, status: row.status, linhas };
+  return {
+    id: row.id,
+    salario,
+    encargos,
+    beneficios,
+    total: salario + encargos + beneficios,
+    status: row.status,
+    linhas: linhasDoCusto(row),
+  };
 }
 
 export async function salvarCusto(input: {
@@ -520,14 +555,11 @@ export async function salvarRateio(input: {
   custoId: string;
   status: CustoStatus;
   total: Cents;
-  linhas: { centroId: string; tipoCentro: CentroTipo; percentual: string }[];
+  linhas: { centroId: string; tipoCentro: CentroTipo; percentual: string; ativo?: boolean }[];
   fechar: boolean;
 }): Promise<void> {
   assertCustoEditavel(input.status);
-  if (input.fechar) fecharRateio(input.linhas, input.total);
-  else if (input.linhas.some((linha) => linha.tipoCentro === "financeiro" || !linha.centroId)) {
-    throw new DomainError("O rateio só aceita centro de contrato ou indireto.");
-  }
+  validarRateio(input.linhas, input.total, input.fechar);
   await escrever("custo.rateio", input);
 }
 
