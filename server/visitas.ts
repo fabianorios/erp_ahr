@@ -3,15 +3,16 @@ import { DomainError } from "../src/services/erp/domain.ts";
 import { emailsClienteParaRevisao } from "../src/services/erp/assinatura.ts";
 import {
   anoSaoPaulo,
-  codigoVisita,
   consultorDe,
   duplicarVisita,
-  erroTabelaVisita,
   horaCurta,
   hojeSaoPaulo,
-  MENSAGEM_SQL_VISITA,
+  identificacaoUsuario,
+  mensagemErroVisita,
+  motivoEnvioSemEmail,
+  MENSAGEM_SQL_CODIGO,
+  AVISO_SEM_VISITA_ANTERIOR,
   participantesDeJson,
-  proximaSequenciaVisita,
   statusAoSalvar,
   validarVisita,
   assertPodeEnviar,
@@ -24,6 +25,7 @@ import { COPIA_EMAIL_CLIENTE, enviarEmail } from "./email.ts";
 import { pdfVisita, type VisitaPdf } from "./visita-pdf.ts";
 
 type Banco = SupabaseClient;
+type Usuario = { nome: string; email: string };
 
 const UUID = /^[0-9a-f-]{36}$/i;
 
@@ -34,10 +36,10 @@ export async function executarVisita(
   usuario: { nome: string; email: string },
 ): Promise<{ id?: string; codigo?: string; status?: string; aviso?: string }> {
   const dados = dadosDe(corpo);
-  if (acao === "visita.salvar") return salvar(db, dados, usuario.nome, false);
-  if (acao === "visita.finalizar") return salvar(db, dados, usuario.nome, true);
-  if (acao === "visita.enviar") return enviar(db, dados);
-  if (acao === "visita.duplicar") return duplicar(db, dados, usuario.nome);
+  if (acao === "visita.salvar") return salvar(db, dados, usuario, false);
+  if (acao === "visita.finalizar") return salvar(db, dados, usuario, true);
+  if (acao === "visita.enviar") return enviar(db, dados, usuario);
+  if (acao === "visita.duplicar") return duplicar(db, dados, usuario);
   throw new DomainError("Ação da visita inválida.");
 }
 
@@ -49,14 +51,15 @@ export async function gerarPdfDaVisita(db: Banco, id: string): Promise<{ pdf: Bu
 async function salvar(
   db: Banco,
   dados: Record<string, unknown>,
-  consultorLogado: string,
+  usuario: Usuario,
   finalizar: boolean,
 ): Promise<{ id: string; codigo: string; status: string }> {
+  await garantirTabelas(db);
   const id = typeof dados.id === "string" && dados.id ? idDe(dados.id) : "";
   const atual = id ? await lerCapa(db, id) : null;
   const status = statusAoSalvar(atual?.status ?? null, finalizar);
-  const visita = validarVisita(formularioDe(dados), { exigente: status === "finalizado", consultorLogado });
-  const linha = {
+  const visita = validarVisita(formularioDe(dados), { exigente: status === "finalizado", consultorLogado: usuario.nome });
+  const linha: Record<string, unknown> = {
     cliente_id: visita.clienteId,
     projeto_sistema: visita.projeto,
     data_visita: visita.data,
@@ -69,12 +72,16 @@ async function salvar(
     deliberacoes_gerais: visita.deliberacoes,
     status_relatorio: status,
   };
+  if (status === "finalizado" && atual?.status !== "finalizado") {
+    linha.finalizado_por = identificacaoUsuario(usuario);
+    linha.finalizado_em = new Date().toISOString();
+  }
   const gravado = id ? await atualizar(db, id, linha) : await inserir(db, linha);
   await substituirFilhos(db, gravado.id, visita);
   return { id: gravado.id, codigo: gravado.codigo, status };
 }
 
-async function duplicar(db: Banco, dados: Record<string, unknown>, consultorLogado: string): Promise<{ id: string; codigo: string; status: string }> {
+async function duplicar(db: Banco, dados: Record<string, unknown>, usuario: Usuario): Promise<{ id: string; codigo: string; status: string }> {
   const clienteId = idDe(dados.clienteId, "Cliente");
   const { data, error } = await db
     .from("erp_visitas_tecnicas")
@@ -85,9 +92,9 @@ async function duplicar(db: Banco, dados: Record<string, unknown>, consultorLoga
     .limit(1);
   falhar(error);
   const origemId = data?.[0]?.id ? String(data[0].id) : "";
-  if (!origemId) throw new DomainError("Este cliente ainda não tem visita técnica.");
+  if (!origemId) throw new DomainError(AVISO_SEM_VISITA_ANTERIOR);
   const origem = await lerVisita(db, origemId);
-  const consultor = consultorDe("", consultorLogado);
+  const consultor = consultorDe("", usuario.nome);
   const copia = duplicarVisita(
     {
       clienteId: origem.form.clienteId,
@@ -99,10 +106,10 @@ async function duplicar(db: Banco, dados: Record<string, unknown>, consultorLoga
     hojeSaoPaulo(),
     consultor,
   );
-  return salvar(db, { ...copia }, consultorLogado, false);
+  return salvar(db, { ...copia }, usuario, false);
 }
 
-async function enviar(db: Banco, dados: Record<string, unknown>): Promise<{ id: string; aviso?: string }> {
+async function enviar(db: Banco, dados: Record<string, unknown>, usuario: Usuario): Promise<{ id: string }> {
   const id = idDe(dados.id);
   const visita = await lerVisita(db, id);
   assertPodeEnviar(visita.status);
@@ -110,9 +117,8 @@ async function enviar(db: Banco, dados: Record<string, unknown>): Promise<{ id: 
   try {
     emails = await emailsDoCliente(db, visita.form.clienteId);
   } catch (error) {
-    if (error instanceof DomainError) {
-      throw new DomainError("Este cliente não tem e-mail válido. O relatório continua como Finalizado.");
-    }
+    const motivo = error instanceof DomainError ? motivoEnvioSemEmail(error.message) : null;
+    if (motivo) throw new DomainError(motivo);
     throw error;
   }
   const pdf = pdfVisita(visita.pdf, emissaoSaoPaulo(new Date()));
@@ -133,7 +139,11 @@ async function enviar(db: Banco, dados: Record<string, unknown>): Promise<{ id: 
     const message = falhaEnvio instanceof Error ? falhaEnvio.message : "Não foi possível enviar o e-mail.";
     throw new DomainError(message);
   }
-  const { error } = await db.from("erp_visitas_tecnicas").update({ status_relatorio: "enviado" }).eq("id", id);
+  const { error } = await db.from("erp_visitas_tecnicas").update({
+    status_relatorio: "enviado",
+    enviado_por: identificacaoUsuario(usuario),
+    enviado_em: new Date().toISOString(),
+  }).eq("id", id);
   falhar(error);
   return { id };
 }
@@ -152,9 +162,8 @@ async function emailsDoCliente(db: Banco, clienteId: string): Promise<string[]> 
 }
 
 async function inserir(db: Banco, linha: Record<string, unknown>): Promise<{ id: string; codigo: string }> {
-  const ano = anoSaoPaulo();
-  for (let tentativa = 0; tentativa < 5; tentativa += 1) {
-    const codigo = codigoVisita(ano, await proxima(db, ano));
+  for (let tentativa = 0; tentativa < 3; tentativa += 1) {
+    const codigo = await proximoCodigo(db);
     const { data, error } = await db.from("erp_visitas_tecnicas").insert({ ...linha, codigo_sequencial: codigo }).select("id").single();
     if (!error && data?.id) return { id: String(data.id), codigo };
     if (error?.code === "23505") continue;
@@ -163,17 +172,31 @@ async function inserir(db: Banco, linha: Record<string, unknown>): Promise<{ id:
   throw new DomainError("Não foi possível gerar o código da visita.");
 }
 
+async function garantirTabelas(db: Banco): Promise<void> {
+  const { error } = await db.from("erp_visitas_tecnicas").select("id").limit(1);
+  if (error) falhar(error);
+}
+
+async function proximoCodigo(db: Banco): Promise<string> {
+  const { data, error } = await db.rpc("erp_proximo_codigo_visita", { p_ano: anoSaoPaulo() });
+  if (error) {
+    const orientacao = mensagemErroVisita(error.message, error.code ?? "");
+    if (error.code === "PGRST202" || error.code === "42883" || orientacao === MENSAGEM_SQL_CODIGO) {
+      throw new DomainError(MENSAGEM_SQL_CODIGO);
+    }
+    if (orientacao) throw new DomainError(orientacao);
+    falhar(error);
+  }
+  const codigo = typeof data === "string" ? data : "";
+  if (!/^VIS-\d{4}-\d{3,}$/.test(codigo)) throw new DomainError(MENSAGEM_SQL_CODIGO);
+  return codigo;
+}
+
 async function atualizar(db: Banco, id: string, linha: Record<string, unknown>): Promise<{ id: string; codigo: string }> {
   const { data, error } = await db.from("erp_visitas_tecnicas").update(linha).eq("id", id).select("id, codigo_sequencial").single();
   falhar(error);
   if (!data?.id) throw new DomainError("Visita não encontrada.");
   return { id: String(data.id), codigo: String(data.codigo_sequencial) };
-}
-
-async function proxima(db: Banco, ano: number): Promise<number> {
-  const { data, error } = await db.from("erp_visitas_tecnicas").select("codigo_sequencial").like("codigo_sequencial", `VIS-${ano}-%`);
-  falhar(error);
-  return proximaSequenciaVisita((data ?? []).map((item) => String(item.codigo_sequencial ?? "")), ano);
 }
 
 async function substituirFilhos(db: Banco, visitaId: string, visita: ReturnType<typeof validarVisita>): Promise<void> {
@@ -359,7 +382,8 @@ function um<T>(valor: T | T[] | null | undefined): T | null {
 
 function falhar(error: { message: string; code?: string } | null): void {
   if (!error) return;
-  if (erroTabelaVisita(error.message)) throw new DomainError(MENSAGEM_SQL_VISITA);
+  const orientacao = mensagemErroVisita(error.message, error.code ?? "");
+  if (orientacao) throw new DomainError(orientacao);
   const texto = error.message.replace(/^.*ERROR:\s*/i, "").trim();
   throw new DomainError(texto || "Não foi possível gravar a visita.");
 }

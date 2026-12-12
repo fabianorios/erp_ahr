@@ -1,6 +1,7 @@
 -- Relatório de visita técnica e implantação.
 -- Não emite NFS-e, não altera Cora e não mexe no banco do Gestão.
 -- Cole este script no SQL Editor do projeto do ERP e execute uma vez.
+-- Quem já rodou este arquivo precisa rodar também sql/visitas-tecnicas-codigo.sql.
 
 CREATE TABLE IF NOT EXISTS public.erp_visitas_tecnicas (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -4,6 +4,12 @@ export const PROJETO_PADRAO = "Implantação ERP AHR";
 export const CONSULTOR_PADRAO = "Fabiano Oliveira Rios";
 export const MENSAGEM_SQL_VISITA =
   "Falta criar as tabelas de visita técnica. Rode sql/visitas-tecnicas.sql no SQL Editor do projeto do ERP.";
+export const MENSAGEM_SQL_CODIGO =
+  "Falta o contador do código da visita. Rode sql/visitas-tecnicas-codigo.sql no SQL Editor do projeto do ERP.";
+export const AVISO_EXEMPLO_SEM_CLIENTE =
+  "Não há cliente com Andorra no nome. Escolha o cliente antes de salvar.";
+export const AVISO_SEM_VISITA_ANTERIOR =
+  "Este cliente ainda não tem visita técnica. Nada foi copiado.";
 
 export const MODULOS = [
   "Cadastros Base",
@@ -235,9 +241,45 @@ export function visitaConteudoVazio(form: VisitaFormulario): boolean {
   return form.diagnostico.length === 0 && form.pendencias.length === 0 && form.plano.length === 0;
 }
 
-export function exibirExemplo(nova: boolean, status: StatusRelatorio | null, form: VisitaFormulario): boolean {
-  if (nova) return true;
-  return status === "rascunho" && visitaConteudoVazio(form);
+export function exibirExemplo(nova: boolean, form: VisitaFormulario): boolean {
+  return nova && visitaConteudoVazio(form);
+}
+
+export function identificacaoUsuario(usuario: { nome: string; email: string }): string {
+  const email = usuario.email.trim();
+  const nome = usuario.nome.trim();
+  const nomeReal = nome && nome.toUpperCase() !== "AHR" ? nome : "";
+  if (nomeReal && email) return `${nomeReal} · ${email}`;
+  if (email) return email;
+  if (nomeReal) return nomeReal;
+  return "Equipe AHR";
+}
+
+export function auditoriaTexto(acao: string, quem: string, quando: string): string {
+  const hora = quando ? emissaoSaoPaulo(new Date(quando)) : "";
+  if (quem && hora) return `${acao} por ${quem} em ${hora}.`;
+  if (quem) return `${acao} por ${quem}.`;
+  if (hora) return `${acao} em ${hora}.`;
+  return "";
+}
+
+export function motivoEnvioSemEmail(mensagem: string): string | null {
+  if (!/e-mail/i.test(mensagem)) return null;
+  if (/inválido/i.test(mensagem)) {
+    return "O e-mail do cliente está inválido. Corrija o cadastro da pessoa. O relatório continua como Finalizado.";
+  }
+  return "Este cliente não tem e-mail. Informe o e-mail da pessoa ou de um contato. O relatório continua como Finalizado.";
+}
+
+export function mensagemErroVisita(message: string, code = ""): string | null {
+  const texto = `${code} ${message}`;
+  const ausente = /schema cache|does not exist|could not find|42P01|42703|42883|PGRST/i.test(texto);
+  if (!ausente) return null;
+  if (/erp_proximo_codigo_visita|erp_visitas_codigos|finalizado_por|finalizado_em|enviado_por|enviado_em/i.test(texto)) {
+    return MENSAGEM_SQL_CODIGO;
+  }
+  if (/erp_visitas_/i.test(texto)) return MENSAGEM_SQL_VISITA;
+  return null;
 }
 
 export function clienteComNome(clientes: { id: string; nome: string }[], trecho: string): string {
@@ -376,10 +418,6 @@ export function emailRelatorioVisita(codigo: string, cliente: string, data: stri
     assunto: `Relatório de visita técnica ${codigo} — ${cliente}`,
     texto: `Olá,\n\nSegue o relatório de visita técnica e implantação ${codigo}, da visita de ${dataExtensoCurta(data)} — ${cliente}.\n\nO PDF está em anexo.\n\nAHR Brasil — Consultoria de TI e Processos\n+55 (11) 92149-0919`,
   };
-}
-
-export function erroTabelaVisita(message: string): boolean {
-  return /erp_visitas_/i.test(message) && /schema cache|does not exist|could not find|42P01|PGRST/i.test(message);
 }
 
 export function filtrarVisitas<T extends { clienteId: string; data: string; consultor: string; status: string }>(

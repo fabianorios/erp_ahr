@@ -1,10 +1,9 @@
 import { supabase } from "@/integrations/supabase/client";
 import { DomainError } from "@/services/erp/domain";
 import {
-  erroTabelaVisita,
   horaCurta,
   impeditivasAbertas,
-  MENSAGEM_SQL_VISITA,
+  mensagemErroVisita,
   participantesDeJson,
   type StatusRelatorio,
   type VisitaFormulario,
@@ -17,9 +16,10 @@ function banco() {
   return supabase as unknown as { from: (table: string) => any };
 }
 
-function falha(error: { message: string } | null): void {
+function falha(error: { message: string; code?: string } | null): void {
   if (!error) return;
-  if (erroTabelaVisita(error.message)) throw new DomainError(MENSAGEM_SQL_VISITA);
+  const orientacao = mensagemErroVisita(error.message, error.code ?? "");
+  if (orientacao) throw new DomainError(orientacao);
   throw new DomainError(error.message.replace(/^.*ERROR:\s*/i, "").trim() || "Não foi possível ler a visita.");
 }
 
@@ -60,6 +60,10 @@ export type VisitaDetalhe = VisitaFormulario & {
   codigo: string;
   status: StatusRelatorio;
   duracao: string;
+  finalizadoPor: string;
+  finalizadoEm: string;
+  enviadoPor: string;
+  enviadoEm: string;
 };
 
 export async function listarVisitas(): Promise<VisitaListaItem[]> {
@@ -96,6 +100,7 @@ export async function obterVisita(id: string): Promise<VisitaDetalhe | null> {
       .select(`
         id, codigo_sequencial, cliente_id, projeto_sistema, data_visita, hora_chegada, hora_saida, duracao_calculada,
         consultor_nome, participantes_cliente, objetivo_agenda, deliberacoes_gerais, status_relatorio,
+        finalizado_por, finalizado_em, enviado_por, enviado_em,
         erp_visitas_diagnostico(modulo, estagio_atual, detalhamento_tecnico, ordem),
         erp_visitas_pendencias(codigo_pendencia, descricao_requisito, impacto_operacional, criticidade, responsavel_tecnico, status, previsao_entrega),
         erp_visitas_plano_acao(acao_entrega, responsavel, status_prazo, ordem)
@@ -136,6 +141,10 @@ export async function obterVisita(id: string): Promise<VisitaDetalhe | null> {
     codigo: String(row.codigo_sequencial ?? ""),
     status: statusDe(row.status_relatorio),
     duracao: String(row.duracao_calculada ?? ""),
+    finalizadoPor: String(row.finalizado_por ?? ""),
+    finalizadoEm: row.finalizado_em ? String(row.finalizado_em) : "",
+    enviadoPor: String(row.enviado_por ?? ""),
+    enviadoEm: row.enviado_em ? String(row.enviado_em) : "",
     clienteId: String(row.cliente_id ?? ""),
     projeto: String(row.projeto_sistema ?? ""),
     data: String(row.data_visita ?? "").slice(0, 10),

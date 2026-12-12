@@ -15,6 +15,8 @@ import {
   CRITICIDADES,
   ESTAGIOS,
   STATUS_PENDENCIA,
+  AVISO_EXEMPLO_SEM_CLIENTE,
+  auditoriaTexto,
   clienteComNome,
   codigoPendencia,
   consultorDe,
@@ -41,6 +43,7 @@ export function VisitaPage() {
   const visita = useQuery({ queryKey: ["erp", "visita", id], queryFn: () => obterVisita(id ?? ""), enabled: Boolean(id) });
   const clientes = useQuery({ queryKey: ["erp", "clientes"], queryFn: listarClientesFinanceiros });
   const [form, setForm] = useState<VisitaFormulario>(() => formularioVisitaVazio(consultorDe("", nome), hojeSaoPaulo()));
+  const [avisoExemplo, setAvisoExemplo] = useState("");
   const [moduloNovo, setModuloNovo] = useState("");
   const atual = visita.data;
   const editavel = canEdit && (nova || (atual ? visitaEditavel(atual.status) : false));
@@ -84,14 +87,20 @@ export function VisitaPage() {
         />
         <div className="flex flex-wrap gap-2">
           {atual && <Pill valor={atual.status} />}
-          {exibirExemplo(nova, atual?.status ?? null, form) && editavel && (
+          {exibirExemplo(nova, form) && editavel && (
             <Button
               type="button"
               variant="outline"
+              disabled={clientes.isLoading}
               onClick={() => {
                 const clienteId = clienteComNome(clientes.data ?? [], "Andorra");
                 setForm(exemploVisita(clienteId, form.consultor || consultorDe("", nome)));
-                if (!clienteId) toast("Não há cliente com Andorra no nome. Escolha o cliente antes de salvar.");
+                if (clienteId) {
+                  setAvisoExemplo("");
+                  return;
+                }
+                setAvisoExemplo(AVISO_EXEMPLO_SEM_CLIENTE);
+                toast.warning(AVISO_EXEMPLO_SEM_CLIENTE);
               }}
             >
               Preencher com exemplo
@@ -99,6 +108,9 @@ export function VisitaPage() {
           )}
         </div>
       </div>
+      {avisoExemplo && <p className="text-sm text-destructive">{avisoExemplo}</p>}
+      {atual?.finalizadoEm && <p className="text-sm text-muted-foreground">{auditoriaTexto("Finalizado", atual.finalizadoPor, atual.finalizadoEm)}</p>}
+      {atual?.enviadoEm && <p className="text-sm text-muted-foreground">{auditoriaTexto("Enviado ao cliente", atual.enviadoPor, atual.enviadoEm)}</p>}
       <AvisoConsulta erro={visita.error ?? clientes.error} />
 
       <Card>
@@ -106,7 +118,7 @@ export function VisitaPage() {
           <h2 className="text-sm font-semibold">1. Identificação</h2>
           <div className="grid gap-3 md:grid-cols-2">
             <Campo label="Cliente">
-              <Select disabled={!editavel} value={form.clienteId || undefined} onValueChange={(clienteId) => setForm({ ...form, clienteId })}>
+              <Select disabled={!editavel} value={form.clienteId || undefined} onValueChange={(clienteId) => { setForm({ ...form, clienteId }); if (clienteId) setAvisoExemplo(""); }}>
                 <SelectTrigger><SelectValue placeholder="Escolha o cliente" /></SelectTrigger>
                 <SelectContent>
                   {(clientes.data ?? []).map((cliente) => (

@@ -12,9 +12,16 @@ import {
   duracaoCalculada,
   emailRelatorioVisita,
   emissaoSaoPaulo,
-  erroTabelaVisita,
+  AVISO_EXEMPLO_SEM_CLIENTE,
+  AVISO_SEM_VISITA_ANTERIOR,
+  auditoriaTexto,
   exemploVisita,
   exibirExemplo,
+  identificacaoUsuario,
+  mensagemErroVisita,
+  motivoEnvioSemEmail,
+  MENSAGEM_SQL_CODIGO,
+  MENSAGEM_SQL_VISITA,
   filtrarVisitas,
   formularioVisitaVazio,
   impeditivasAbertas,
@@ -83,7 +90,7 @@ describe("visita técnica", () => {
     assert.throws(() => statusAoSalvar("enviado", false), DomainError);
   });
 
-  it("preenche o exemplo da Andorra sem gravar e só oferece em visita nova ou rascunho vazio", () => {
+  it("preenche o exemplo da Andorra sem gravar e só oferece em visita nova vazia", () => {
     const exemplo = exemploVisita("", "Maria Souza");
     assert.equal(exemplo.clienteId, "");
     assert.equal(exemplo.data, "2026-11-27");
@@ -101,10 +108,12 @@ describe("visita técnica", () => {
     assert.equal(clienteComNome([{ id: "b", nome: "Outra" }], "andorra"), "");
     const vazio = formularioVisitaVazio("Maria", "2026-12-04");
     assert.equal(visitaConteudoVazio(vazio), true);
-    assert.equal(exibirExemplo(true, null, exemplo), true);
-    assert.equal(exibirExemplo(false, "rascunho", vazio), true);
-    assert.equal(exibirExemplo(false, "rascunho", exemplo), false);
-    assert.equal(exibirExemplo(false, "finalizado", vazio), false);
+    assert.equal(exemplo.clienteId, "");
+    assert.equal(exibirExemplo(true, vazio), true);
+    assert.equal(exibirExemplo(true, exemplo), false);
+    assert.equal(exibirExemplo(false, vazio), false);
+    assert.match(AVISO_EXEMPLO_SEM_CLIENTE, /Escolha o cliente antes de salvar/);
+    assert.match(AVISO_SEM_VISITA_ANTERIOR, /Nada foi copiado/);
   });
 
   it("duplica módulos, pendências e plano num rascunho de hoje", () => {
@@ -145,7 +154,16 @@ describe("visita técnica", () => {
     longo.deliberacoes = "Acordo registrado. ".repeat(400);
     const varias = pdfVisita(longo, emissaoSaoPaulo(new Date("2026-12-04T14:04:00Z")));
     assert.ok(varias.toString("latin1").includes("de 2") || varias.toString("latin1").includes("de 3"));
-    assert.equal(erroTabelaVisita("Could not find the table public.erp_visitas_tecnicas in the schema cache"), true);
+    assert.equal(mensagemErroVisita("Could not find the table public.erp_visitas_tecnicas in the schema cache"), MENSAGEM_SQL_VISITA);
+    assert.equal(mensagemErroVisita("Could not find the function public.erp_proximo_codigo_visita in the schema cache"), MENSAGEM_SQL_CODIGO);
+    assert.equal(mensagemErroVisita("column finalizado_por of erp_visitas_tecnicas does not exist"), MENSAGEM_SQL_CODIGO);
+    assert.equal(mensagemErroVisita("duplicate key value"), null);
+    assert.match(motivoEnvioSemEmail("O e-mail do cliente está inválido. Corrija o cadastro da pessoa antes de enviar.") ?? "", /continua como Finalizado/);
+    assert.match(motivoEnvioSemEmail("Informe o e-mail do cliente antes de enviar a proposta.") ?? "", /não tem e-mail/);
+    assert.equal(motivoEnvioSemEmail("Microsoft Graph 403"), null);
+    assert.equal(identificacaoUsuario({ nome: "Maria Souza", email: "maria@ahrbrasil.com.br" }), "Maria Souza · maria@ahrbrasil.com.br");
+    assert.equal(identificacaoUsuario({ nome: "AHR", email: "maria@ahrbrasil.com.br" }), "maria@ahrbrasil.com.br");
+    assert.equal(auditoriaTexto("Finalizado", "Maria Souza · maria@ahrbrasil.com.br", "2026-12-04T14:04:00Z"), "Finalizado por Maria Souza · maria@ahrbrasil.com.br em 04/12/2026 11:04.");
     assert.equal(filtrarVisitas([{ clienteId: CLIENTE, data: "2026-11-27", consultor: "Maria", status: "rascunho" }], {
       clienteId: CLIENTE,
       data: "2026-11-27",
