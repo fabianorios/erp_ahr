@@ -31,6 +31,7 @@ import {
   editarTituloPrevisto,
   encerrarContrato,
   faturarTitulo,
+  dataCalendario,
   filtrarPeriodo,
   montarFluxo,
   mudarBoleto,
@@ -45,6 +46,7 @@ import {
   registrarBoleto,
   registrarNfse,
   normalizarPessoa,
+  saldoDoPeriodo,
   somarFluxo,
   validarCentroIndireto,
   validarCodigoCentro,
@@ -151,6 +153,16 @@ function diaMargem(value: unknown): string {
 function diaMargemOu(value: unknown): string | null {
   if (value == null || value === "") return null;
   return diaMargem(value);
+}
+
+function dataConsulta(value: unknown, rotulo: string): string {
+  if (typeof value !== "string") throw new DomainError(`${rotulo} inválida.`);
+  return dataCalendario(value, rotulo);
+}
+
+function dataConsultaOu(value: unknown, rotulo: string): string | null {
+  if (value == null || value === "") return null;
+  return dataConsulta(value, rotulo);
 }
 
 function um<T>(value: T | T[] | null | undefined): T | null {
@@ -1225,22 +1237,23 @@ export async function carregarFluxo(de: string, ate: string) {
         descricao: row.descricao,
         status: row.status,
         valor: cents(row.valor),
-        vencimento: dia(row.vencimento),
+        vencimento: dataConsulta(row.vencimento, "Vencimento"),
         valorRecebido: row.valor_recebido == null ? null : cents(row.valor_recebido),
-        dataRecebimento: diaOu(row.data_recebimento),
+        dataRecebimento: dataConsultaOu(row.data_recebimento, "Recebimento"),
       })),
       contas: contas.map((row) => ({
         descricao: um<{ descricao: string }>(row.erp_despesas)?.descricao ?? "Conta a pagar",
         status: row.status,
         valor: cents(row.valor),
-        vencimento: dia(row.vencimento),
-        dataPagamento: diaOu(row.data_pagamento),
+        vencimento: dataConsulta(row.vencimento, "Vencimento"),
+        dataPagamento: dataConsultaOu(row.data_pagamento, "Pagamento"),
       })),
     }),
     de,
     ate,
   );
-  return { movimentos, totais: somarFluxo(movimentos) };
+  const totais = somarFluxo(movimentos);
+  return { movimentos, totais, saldoPeriodo: saldoDoPeriodo(totais) };
 }
 
 export type LinhaMargem = {

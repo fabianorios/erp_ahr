@@ -1658,6 +1658,46 @@ export function baixaManual(input: {
   return { valorRecebido, data: assertData(input.data, "Data da baixa"), meio: input.meio };
 }
 
+export const FUSO_FLUXO = "America/Sao_Paulo";
+
+/** Dia de calendário YYYY-MM-DD. O prefixo permanece; o fuso não empurra o dia. */
+export function dataCalendario(value: string, rotulo = "Data"): string {
+  const match = /^(\d{4}-\d{2}-\d{2})(?:$|[T ].*)/.exec(value.trim());
+  if (!match) throw new DomainError(`${rotulo} inválida.`);
+  return assertData(match[1], rotulo);
+}
+
+export function hojeCalendario(agora = new Date(), fuso = FUSO_FLUXO): string {
+  const partes = new Intl.DateTimeFormat("en-US", {
+    timeZone: fuso,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(agora);
+  const ler = (tipo: Intl.DateTimeFormatPartTypes) => partes.find((parte) => parte.type === tipo)?.value ?? "";
+  return dataCalendario(`${ler("year")}-${ler("month")}-${ler("day")}`, "Data");
+}
+
+export function periodoMesAtual(agora = new Date()): { inicio: string; fim: string } {
+  const mes = hojeCalendario(agora).slice(0, 7);
+  const [ano, numero] = mes.split("-").map(Number);
+  const ultimo = new Date(Date.UTC(ano, numero, 0)).getUTCDate();
+  return { inicio: `${mes}-01`, fim: dataCalendario(`${mes}-${String(ultimo).padStart(2, "0")}`, "Fim") };
+}
+
+export function bloqueioConsulta(inicio: string, fim: string): "incompleto" | "invertido" | "invalido" | null {
+  if (!inicio.trim() || !fim.trim()) return "incompleto";
+  try {
+    const de = dataCalendario(inicio, "Início");
+    const ate = dataCalendario(fim, "Fim");
+    if (ate < de) return "invertido";
+    return null;
+  } catch (error) {
+    if (error instanceof DomainError) return "invalido";
+    throw error;
+  }
+}
+
 export type Movimento = {
   data: string;
   natureza: "entrada" | "saida";
@@ -1665,6 +1705,18 @@ export type Movimento = {
   origem: "receber" | "pagar";
   descricao: string;
   valor: Cents;
+};
+
+export type FiltroFluxo = {
+  tipo: "todos" | Movimento["natureza"];
+  status: "todos" | Movimento["situacao"];
+};
+
+export type GrupoFluxo = {
+  tipo: Movimento["natureza"];
+  status: Movimento["situacao"];
+  movimentos: Movimento[];
+  total: Cents;
 };
 
 export function montarFluxo(input: {
@@ -1688,7 +1740,7 @@ export function montarFluxo(input: {
   for (const titulo of input.titulos) {
     if (titulo.status !== "recebido" && titulo.status !== "cancelado") {
       movimentos.push({
-        data: titulo.vencimento,
+        data: dataCalendario(titulo.vencimento, "Vencimento"),
         natureza: "entrada",
         situacao: "previsto",
         origem: "receber",
@@ -1698,7 +1750,7 @@ export function montarFluxo(input: {
     }
     if (titulo.status === "recebido" && titulo.dataRecebimento && titulo.valorRecebido != null) {
       movimentos.push({
-        data: titulo.dataRecebimento,
+        data: dataCalendario(titulo.dataRecebimento, "Recebimento"),
         natureza: "entrada",
         situacao: "realizado",
         origem: "receber",
@@ -1710,7 +1762,7 @@ export function montarFluxo(input: {
   for (const conta of input.contas) {
     if (conta.status === "a_pagar") {
       movimentos.push({
-        data: conta.vencimento,
+        data: dataCalendario(conta.vencimento, "Vencimento"),
         natureza: "saida",
         situacao: "previsto",
         origem: "pagar",
@@ -1720,7 +1772,7 @@ export function montarFluxo(input: {
     }
     if (conta.status === "paga" && conta.dataPagamento) {
       movimentos.push({
-        data: conta.dataPagamento,
+        data: dataCalendario(conta.dataPagamento, "Pagamento"),
         natureza: "saida",
         situacao: "realizado",
         origem: "pagar",
@@ -1733,10 +1785,14 @@ export function montarFluxo(input: {
 }
 
 export function filtrarPeriodo(movimentos: Movimento[], de: string, ate: string): Movimento[] {
-  const inicio = assertData(de, "Início");
-  const fim = assertData(ate, "Fim");
+  const inicio = dataCalendario(de, "Início");
+  const fim = dataCalendario(ate, "Fim");
   if (fim < inicio) throw new DomainError("O fim do período não pode ser antes do início.");
-  return movimentos.filter((movimento) => movimento.data >= inicio && movimento.data <= fim);
+  return movimentos.flatMap((movimento) => {
+    const data = dataCalendario(movimento.data, "Data");
+    if (data < inicio || data > fim) return [];
+    return [{ ...movimento, data }];
+  });
 }
 
 export function somarFluxo(movimentos: Movimento[]): {
@@ -1753,6 +1809,40 @@ export function somarFluxo(movimentos: Movimento[]): {
     realizadoEntradas: total("realizado", "entrada"),
     realizadoSaidas: total("realizado", "saida"),
   };
+}
+
+export function saldoDoPeriodo(totais: {
+  previstoEntradas: Cents;
+  previstoSaidas: Cents;
+  realizadoEntradas: Cents;
+  realizadoSaidas: Cents;
+}): { previsto: Cents; realizado: Cents } {
+  return {
+    previsto: totais.previstoEntradas - totais.previstoSaidas,
+    realizado: totais.realizadoEntradas - totais.realizadoSaidas,
+  };
+}
+
+export function filtrarMovimentos(movimentos: Movimento[], filtro: FiltroFluxo): Movimento[] {
+  return movimentos.filter((movimento) => {
+    if (filtro.tipo !== "todos" && movimento.natureza !== filtro.tipo) return false;
+    if (filtro.status !== "todos" && movimento.situacao !== filtro.status) return false;
+    return true;
+  });
+}
+
+const ORDEM_GRUPOS: { tipo: Movimento["natureza"]; status: Movimento["situacao"] }[] = [
+  { tipo: "entrada", status: "previsto" },
+  { tipo: "entrada", status: "realizado" },
+  { tipo: "saida", status: "previsto" },
+  { tipo: "saida", status: "realizado" },
+];
+
+export function agruparFluxo(movimentos: Movimento[]): GrupoFluxo[] {
+  return ORDEM_GRUPOS.map((grupo) => {
+    const itens = movimentos.filter((movimento) => movimento.natureza === grupo.tipo && movimento.situacao === grupo.status);
+    return { ...grupo, movimentos: itens, total: itens.reduce((acc, item) => acc + item.valor, 0) };
+  }).filter((grupo) => grupo.movimentos.length > 0);
 }
 
 export type TituloMargem = {

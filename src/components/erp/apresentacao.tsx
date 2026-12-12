@@ -41,6 +41,8 @@ const ROTULOS: Record<string, string> = {
   realizado: "Realizado",
   receber: "Conta a receber",
   pagar: "Conta a pagar",
+  entrada: "Entrada",
+  saida: "Saída",
   ativo: "Ativo",
   inativo: "Inativo",
   pendente: "Pendente",
