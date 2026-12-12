@@ -1,4 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
+import { OPERACAO_CANCELAR_CONTA, OPERACAO_PAGAR_CONTA } from "@/services/erp/acoes-financeiras";
 import {
   DomainError,
   type BoletoStatus,
@@ -394,12 +395,12 @@ export async function salvarDespesa(
 
 export async function pagarConta(contaId: string, status: ContaPagarStatus, data: string): Promise<void> {
   pagarDespesa(status, data);
-  await escrever("despesa.pagar", { contaId, data });
+  await escrever(OPERACAO_PAGAR_CONTA, { contaId, data });
 }
 
 export async function cancelarConta(contaId: string, status: ContaPagarStatus): Promise<void> {
   cancelarDespesa(status);
-  await escrever("despesa.cancelar", { contaId });
+  await escrever(OPERACAO_CANCELAR_CONTA, { contaId });
 }
 
 export async function excluirDespesa(id: string, status: ContaPagarStatus): Promise<void> {

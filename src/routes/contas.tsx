@@ -10,6 +10,7 @@ import { AvisoConsulta, Campo, CampoDinheiro, Pill, TituloPagina, dataBr, execut
 import { BoletoTitulo } from "@/components/erp/boleto-titulo";
 import { ListaFinanceira, filtroVisivelVazio, type LinhaLista } from "@/components/erp/lista-financeira";
 import { textoParcela } from "@/components/erp/rotulos-titulo";
+import { TEXTO_BAIXA_LISTA, textoBaixaBoletoEmitido } from "@/services/erp/acoes-financeiras";
 import { useAuth } from "@/lib/auth-context";
 import { abrirPdfBoleto, abrirPdfNfse, atualizarTitulo, buscarPdfNfse, cancelarNfseNacional, criarTituloAvulso, emitirNfNacional, excluirTitulo, listarCentros, listarClientesFinanceiros, listarTitulos, obterTitulo, type TituloItem } from "@/services/erp/api";
 import { DomainError, centsToReais, formatBrl, montarTitulosAvulsos, podeExcluirTitulo, reaisToCents } from "@/services/erp/domain";
@@ -128,7 +129,7 @@ function ListaReceber() {
   return (
     <ListaFinanceira
       titulo="Contas a receber"
-      descricao="A lista de todos os títulos a receber. Incluir abre o formulário e, ao gravar ou cancelar, volta para cá."
+      descricao={`A lista de todos os títulos a receber. Incluir abre o formulário e, ao gravar ou cancelar, volta para cá. ${TEXTO_BAIXA_LISTA}`}
       erro={titulos.error ?? centros.error}
       carregando={titulos.isLoading}
       canEdit={canEdit}
@@ -222,6 +223,7 @@ function FormularioReceber({ id, incluindo, alterando }: { id?: string; incluind
   }, [id, aberto.data]);
 
   const tituloExibido = (id && aberto.data?.id === id ? aberto.data : null) ?? editando;
+  const avisoBaixa = textoBaixaBoletoEmitido(tituloExibido?.boleto ?? null);
   const avulso = !editando || (!editando.propostaId && !editando.contratoId);
   const podeMudar = !editando || (editando.status === "previsto" && !editando.nfse && !editando.boleto);
   const alterado = Boolean(
@@ -245,6 +247,7 @@ function FormularioReceber({ id, incluindo, alterando }: { id?: string; incluind
         />
         <Button type="button" variant="outline" onClick={() => navigate("/contas")}>{vendo ? "Voltar para a lista" : "Cancelar"}</Button>
       </div>
+      {avisoBaixa && <p className="text-sm text-muted-foreground">{avisoBaixa}</p>}
       <AvisoConsulta erro={aberto.error ?? centros.error} />
       {vendo && tituloExibido && (
         <Card>

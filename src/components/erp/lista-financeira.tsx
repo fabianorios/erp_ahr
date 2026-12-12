@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { AvisoConsulta, Campo, Pill, TituloPagina, dataBr, reais } from "@/components/erp/apresentacao";
+import { itensMaisAcoes } from "@/services/erp/acoes-financeiras";
 import { paginar, totaisLista } from "@/services/erp/lista";
 
 export type OpcaoLista = { valor: string; rotulo: string };
@@ -89,38 +90,12 @@ export function ListaFinanceira({
   const [avancado, setAvancado] = useState(false);
   const [tamanho, setTamanho] = useState(25);
   const [pagina, setPagina] = useState(1);
-  const [menu, setMenu] = useState<{ id: string; top: number; left: number } | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const maisAcoes = itensMaisAcoes();
   const chave = JSON.stringify(filtro);
 
   useEffect(() => {
     setPagina(1);
   }, [chave, tamanho]);
-
-  useEffect(() => {
-    if (!menu) return;
-    function fechar(evento: MouseEvent) {
-      const alvo = evento.target;
-      if (!(alvo instanceof Element)) return;
-      if (alvo.closest("[data-menu-acao]")) return;
-      if (menuRef.current?.contains(alvo)) return;
-      setMenu(null);
-    }
-    function tecla(evento: KeyboardEvent) {
-      if (evento.key === "Escape") setMenu(null);
-    }
-    function recolher() {
-      setMenu(null);
-    }
-    document.addEventListener("mousedown", fechar);
-    document.addEventListener("keydown", tecla);
-    window.addEventListener("resize", recolher);
-    return () => {
-      document.removeEventListener("mousedown", fechar);
-      document.removeEventListener("keydown", tecla);
-      window.removeEventListener("resize", recolher);
-    };
-  }, [menu]);
 
   const paginas = Math.max(1, Math.ceil(linhas.length / tamanho));
   const atual = Math.min(pagina, paginas);
@@ -270,25 +245,11 @@ export function ListaFinanceira({
                               <IconeLixeira />
                             </BotaoAcao>
                           )}
-                          <button
-                            type="button"
-                            data-menu-acao=""
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-lg leading-none text-foreground hover:bg-accent"
-                            aria-label="Mais ações"
-                            aria-haspopup="menu"
-                            aria-expanded={menu?.id === linha.id}
-                            title="Mais ações"
-                            onClick={(evento) => {
-                              if (menu?.id === linha.id) {
-                                setMenu(null);
-                                return;
-                              }
-                              const rect = evento.currentTarget.getBoundingClientRect();
-                              setMenu({ id: linha.id, top: rect.bottom + 4, left: rect.right });
-                            }}
-                          >
-                            …
-                          </button>
+                          {maisAcoes.map((item) => (
+                            <Button key={item.rotulo} type="button" variant="outline" onClick={() => item.executar(linha.id)}>
+                              {item.rotulo}
+                            </Button>
+                          ))}
                         </div>
                       </td>
                     </tr>
@@ -321,19 +282,6 @@ export function ListaFinanceira({
         <p>Total da página: {totais.quantidadePagina} {totais.quantidadePagina === 1 ? "título" : "títulos"} · {reais(totais.valorPagina)}</p>
         <p>Total do filtro: {totais.quantidadeFiltro} {totais.quantidadeFiltro === 1 ? "título" : "títulos"} · {reais(totais.valorFiltro)}</p>
       </div>
-      {menu && (
-        <div
-          ref={menuRef}
-          role="menu"
-          aria-label="Mais ações"
-          className="fixed z-50 min-w-36 rounded-md border bg-card py-1 text-sm shadow"
-          style={{ top: menu.top, left: menu.left, transform: "translateX(-100%)" }}
-        >
-          <div role="menuitem" className="px-3 py-1.5">Baixar</div>
-          <div role="menuitem" className="px-3 py-1.5">Prorrogar</div>
-          <div role="menuitem" className="px-3 py-1.5">Bloquear</div>
-        </div>
-      )}
     </div>
   );
 }

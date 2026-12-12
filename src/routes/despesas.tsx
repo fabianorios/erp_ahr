@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { AvisoConsulta, Campo, CampoDinheiro, Pill, TituloPagina, dataBr, executar, mesAtual, reais, reaisInput, rotulo } from "@/components/erp/apresentacao";
 import { ListaFinanceira, filtroVisivelVazio, type FiltroVisivel, type LinhaLista } from "@/components/erp/lista-financeira";
+import { TEXTO_ACOES_FICHA_PAGAR, acoesFichaPagar, textoRastroContaPagar } from "@/services/erp/acoes-financeiras";
 import { useAuth } from "@/lib/auth-context";
 import { cancelarConta, criarDespesa, encerrarRecorrencia, excluirContaPagar, excluirDespesa, gerarRecorrenciasAbertas, lancarRecorrencia, listarCentros, listarDespesas, listarFornecedores, pagarConta, salvarDespesa } from "@/services/erp/api";
 import type { DespesaItem } from "@/services/erp/api";
@@ -148,7 +149,7 @@ function ListaDespesas() {
   return (
     <ListaFinanceira
       titulo="Contas a pagar"
-      descricao="A lista de todos os títulos a pagar. Incluir abre o lançamento e, ao gravar ou cancelar, volta para cá."
+      descricao="A lista de todos os títulos a pagar. Incluir abre o lançamento e, ao gravar ou cancelar, volta para cá. Pagar e cancelar o título ficam na ficha."
       erro={despesas.error ?? centros.error ?? fornecedores.error}
       carregando={despesas.isLoading}
       canEdit={canEdit}
@@ -179,6 +180,8 @@ function VerDespesa({ id }: { id: string }) {
   const despesas = useQuery({ queryKey: ["erp", "despesas"], queryFn: listarDespesas });
   const [pagamento, setPagamento] = useState("");
   const item = (despesas.data ?? []).find((linha) => linha.id === id);
+  const acoes = item?.contaId ? acoesFichaPagar(item.contaStatus, canEdit) : [];
+  const rastro = item ? textoRastroContaPagar(item.contaStatus, item.dataPagamento ? dataBr(item.dataPagamento) : null) : null;
   const recarregar = () => qc.invalidateQueries({ queryKey: ["erp"] });
 
   return (
@@ -201,7 +204,7 @@ function VerDespesa({ id }: { id: string }) {
               <Pill valor={item.contaStatus} />
             </div>
             {textoRecorrencia(item) && <p className="text-sm text-muted-foreground">{textoRecorrencia(item)}</p>}
-            {item.dataPagamento && <p className="text-xs text-muted-foreground">Pago em {dataBr(item.dataPagamento)}.</p>}
+            {rastro && <p className="text-sm text-muted-foreground">{rastro}</p>}
             {!item.contaId && <p className="text-sm text-muted-foreground">Este lançamento não tem título a pagar.</p>}
             <div className="flex flex-wrap gap-2">
               {canEdit && <Button type="button" variant="outline" onClick={() => navigate(`/despesas/${item.id}/editar`)}>Alterar</Button>}
@@ -236,33 +239,42 @@ function VerDespesa({ id }: { id: string }) {
                 </Button>
               )}
             </div>
-            {canEdit && item.contaStatus === "a_pagar" && item.contaId && (
-              <div className="flex flex-wrap items-end gap-2">
-                <Campo label="Data do pagamento">
-                  <Input type="date" value={pagamento} onChange={(event) => setPagamento(event.target.value)} />
-                </Campo>
-                <Button
-                  variant="outline"
-                  onClick={() =>
-                    executar(async () => {
-                      await pagarConta(item.contaId!, item.contaStatus, pagamento);
-                      await recarregar();
-                    }, "Conta paga")
-                  }
-                >
-                  Pagar
-                </Button>
-                <Button
-                  variant="ghost"
-                  onClick={() =>
-                    executar(async () => {
-                      await cancelarConta(item.contaId!, item.contaStatus);
-                      await recarregar();
-                    }, "Conta cancelada")
-                  }
-                >
-                  Cancelar
-                </Button>
+            {acoes.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-sm text-muted-foreground">{TEXTO_ACOES_FICHA_PAGAR}</p>
+                <div className="flex flex-wrap items-end gap-2">
+                  <Campo label="Data do pagamento">
+                    <Input type="date" value={pagamento} onChange={(event) => setPagamento(event.target.value)} />
+                  </Campo>
+                  {acoes.includes("pagar") && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() =>
+                        executar(async () => {
+                          await pagarConta(item.contaId!, item.contaStatus, pagamento);
+                          await recarregar();
+                        }, "Conta paga")
+                      }
+                    >
+                      Pagar
+                    </Button>
+                  )}
+                  {acoes.includes("cancelar") && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onClick={() =>
+                        executar(async () => {
+                          await cancelarConta(item.contaId!, item.contaStatus);
+                          await recarregar();
+                        }, "Conta cancelada")
+                      }
+                    >
+                      Cancelar
+                    </Button>
+                  )}
+                </div>
               </div>
             )}
           </CardContent>
