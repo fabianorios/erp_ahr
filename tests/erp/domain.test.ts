@@ -9,8 +9,12 @@ import {
   cancelarDespesa,
   competenciaDoVencimento,
   contratoDaProposta,
+  AVISO_MARGEM_SEM_CENTRO,
+  centroDoTituloAusente,
   comporMargem,
   despesaFinanceiraDoPeriodo,
+  diaCalendario,
+  mesEmSaoPaulo,
   editarTituloPrevisto,
   estruturaPessoasAusente,
   fecharRateio,
@@ -790,5 +794,104 @@ describe("margem no período", () => {
     assert.equal(painel.receitaJuros, 5000);
     const receita = (ct1?.receita ?? 0) + (ct2?.receita ?? 0) + painel.avulsos.reduce((acc, linha) => acc + linha.receita, 0) + painel.overhead.reduce((acc, linha) => acc + linha.receita, 0);
     assert.equal(receita, 270000);
+  });
+
+  it("mantém o dia de calendário e o mês de São Paulo", () => {
+    assert.equal(diaCalendario("2026-03-01"), "2026-03-01");
+    assert.equal(diaCalendario("2026-03-01T00:00:00.000Z"), "2026-03-01");
+    assert.equal(diaCalendario(" 2026-03-31T23:59:59-03:00 "), "2026-03-31");
+    const deslocado = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Sao_Paulo",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date("2026-03-01T00:00:00.000Z"));
+    assert.equal(deslocado, "2026-02-28");
+    assert.equal(mesEmSaoPaulo(new Date("2026-03-01T02:30:00.000Z")), "2026-02");
+    assert.equal(mesEmSaoPaulo(new Date("2026-03-01T03:00:00.000Z")), "2026-03");
+    assert.throws(() => diaCalendario("01/03/2026"), DomainError);
+  });
+
+  it("inclui o dia inicial e o final e recusa fim anterior", () => {
+    const base = {
+      contratos: [{ id: "ct", centroId: "cc" }],
+      centrosIndiretos: [] as string[],
+      pessoal: [{ centroId: "cc", competencia: "2026-03-01", valor: 1000 }],
+      despesas: [
+        { centroId: "cc", competencia: "2026-03-15", tipo: "operacional" as const, valor: 200, cancelada: false },
+        { centroId: "cc", competencia: "2026-03-15T00:00:00.000Z", tipo: "operacional" as const, valor: 50, cancelada: true },
+        { centroId: "fin", competencia: "2026-02-28", tipo: "operacional" as const, valor: 900, cancelada: false },
+      ],
+    };
+    const noDia = comporMargem({
+      ...base,
+      inicio: "2026-03-15",
+      fim: "2026-03-15",
+      titulos: [
+        { id: "no-dia", centroId: "cc", contratoId: "ct", status: "faturado", valor: 4000, valorRecebido: null, vencimento: "2026-03-15T00:00:00.000Z", dataRecebimento: null },
+        { id: "depois", centroId: "cc", contratoId: "ct", status: "previsto", valor: 8000, valorRecebido: null, vencimento: "2026-03-16", dataRecebimento: null },
+      ],
+    });
+    assert.equal(noDia.contratos[0]?.receita, 4000);
+    assert.equal(noDia.contratos[0]?.operacional, 200);
+    assert.equal(noDia.contratos[0]?.pessoal, 0);
+    assert.equal(noDia.contratos[0]?.margem, 3800);
+    assert.throws(() => comporMargem({ ...base, inicio: "2026-03-16", fim: "2026-03-15", titulos: [] }), /antes do início/);
+  });
+
+  it("sem centro no título junta a receita avulsa e avisa a limitação", () => {
+    assert.equal(
+      centroDoTituloAusente({ code: "PGRST204", message: "Could not find the 'centro_custo_id' column of 'erp_contas_receber' in the schema cache" }),
+      true,
+    );
+    assert.equal(centroDoTituloAusente({ message: "Could not find the table 'public.erp_contas_receber' in the schema cache" }), false);
+    assert.equal(centroDoTituloAusente({ message: "permission denied" }), false);
+    assert.match(AVISO_MARGEM_SEM_CENTRO, /titulos-centro\.sql/);
+    assert.match(AVISO_MARGEM_SEM_CENTRO, /titulos-grupo\.sql/);
+
+    const painel = comporMargem({
+      inicio: "2026-03-01",
+      fim: "2026-03-31",
+      centroNoTitulo: false,
+      contratos: [{ id: "ct", centroId: "cc" }],
+      centrosIndiretos: ["adm"],
+      titulos: [
+        { id: "ligado", centroId: "adm", contratoId: "ct", status: "faturado", valor: 50000, valorRecebido: null, vencimento: "2026-03-10", dataRecebimento: null },
+        { id: "indireto", centroId: "adm", contratoId: null, status: "previsto", valor: 7000, valorRecebido: null, vencimento: "2026-03-11", dataRecebimento: null },
+        { id: "outro", centroId: "loja", contratoId: null, status: "previsto", valor: 3000, valorRecebido: null, vencimento: "2026-03-12", dataRecebimento: null },
+        { id: "cancelado", centroId: "adm", contratoId: null, status: "cancelado", valor: 999, valorRecebido: null, vencimento: "2026-03-12", dataRecebimento: null },
+      ],
+      pessoal: [{ centroId: "adm", competencia: "2026-03-01", valor: 4000 }],
+      despesas: [
+        { centroId: "adm", competencia: "2026-03-01", tipo: "operacional", categoria: "Deslocamento", valor: 1500, cancelada: false },
+        { centroId: "fin", competencia: "2026-03-05", tipo: "financeira", categoria: "juros", valor: 100, cancelada: false },
+        { centroId: "fin", competencia: "2026-03-06", tipo: "financeira", categoria: "tarifa_bancaria", valor: 200, cancelada: false },
+        { centroId: "fin", competencia: "2026-03-07", tipo: "financeira", categoria: "iof", valor: 300, cancelada: false },
+        { centroId: "fin", competencia: "2026-03-08", tipo: "financeira", categoria: "iof", valor: 900, cancelada: true },
+        { centroId: "fin", competencia: "2026-03-09", tipo: "financeira", categoria: "multa", valor: 400, cancelada: false },
+        { centroId: "fin", competencia: "2026-04-01", tipo: "financeira", categoria: "juros", valor: 500, cancelada: false },
+      ],
+    });
+    assert.equal(painel.contratos[0]?.receita, 50000);
+    assert.equal(painel.overhead.find((linha) => linha.centroId === "adm")?.receita, 0);
+    assert.equal(painel.overhead.find((linha) => linha.centroId === "adm")?.pessoal, 4000);
+    assert.equal(painel.overhead.find((linha) => linha.centroId === "adm")?.operacional, 1500);
+    assert.equal(painel.overhead.find((linha) => linha.centroId === "adm")?.margem, -5500);
+    assert.equal(painel.avulsos.length, 1);
+    assert.equal(painel.avulsos[0]?.centroId, null);
+    assert.equal(painel.avulsos[0]?.receita, 10000);
+    assert.equal(painel.despesaFinanceira, 600);
+    assert.equal(
+      receitaJurosDoPeriodo(
+        [
+          { status: "recebido", valor: 1000, valorRecebido: 1000, dataRecebimento: "2026-03-20" },
+          { status: "recebido", valor: 1000, valorRecebido: 800, dataRecebimento: "2026-03-21" },
+          { status: "recebido", valor: 1000, valorRecebido: 1500, dataRecebimento: "2026-04-01" },
+        ],
+        "2026-03-01",
+        "2026-03-31",
+      ),
+      0,
+    );
   });
 });

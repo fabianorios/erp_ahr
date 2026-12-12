@@ -24,7 +24,10 @@ import {
   cancelarContrato,
   cancelarDespesa,
   cancelarNfse,
+  AVISO_MARGEM_SEM_CENTRO,
+  centroDoTituloAusente,
   comporMargem,
+  diaCalendario,
   editarTituloPrevisto,
   encerrarContrato,
   faturarTitulo,
@@ -138,6 +141,16 @@ function dia(value: unknown): string {
 function diaOu(value: unknown): string | null {
   if (value == null || value === "") return null;
   return dia(value);
+}
+
+function diaMargem(value: unknown): string {
+  if (typeof value !== "string" || value.length < 10) throw new DomainError("Data ausente.");
+  return diaCalendario(value);
+}
+
+function diaMargemOu(value: unknown): string | null {
+  if (value == null || value === "") return null;
+  return diaMargem(value);
 }
 
 function um<T>(value: T | T[] | null | undefined): T | null {
@@ -1239,45 +1252,63 @@ export type LinhaMargem = {
   margem: Cents;
 };
 
+const SELECT_TITULO_MARGEM = "id, centro_custo_id, contrato_id, status, valor, valor_recebido, vencimento, data_recebimento";
+const SELECT_TITULO_MARGEM_SEM_CENTRO = "id, contrato_id, status, valor, valor_recebido, vencimento, data_recebimento";
+
+async function lerTitulosMargem(): Promise<{ rows: any[]; centroNoTitulo: boolean }> {
+  const consulta = (colunas: string) => banco().from("erp_contas_receber").select(colunas);
+  const comCentro = await consulta(SELECT_TITULO_MARGEM);
+  if (comCentro.error && centroDoTituloAusente(comCentro.error)) {
+    const semCentro = await consulta(SELECT_TITULO_MARGEM_SEM_CENTRO);
+    falha(semCentro.error);
+    return { rows: semCentro.data ?? [], centroNoTitulo: false };
+  }
+  falha(comCentro.error);
+  return { rows: comCentro.data ?? [], centroNoTitulo: true };
+}
+
 export async function carregarMargem(inicio: string, fim: string) {
-  const [contratos, centros, titulos, custos, despesas] = await Promise.all([
+  const [contratos, centros, titulosMargem, custos, despesas] = await Promise.all([
     ler<any>(banco().from("erp_contratos").select("id, status, centro_custo_id, erp_propostas(numero, versao), clients(name)")),
     ler<any>(banco().from("erp_centros_custo").select("id, nome, tipo")),
-    ler<any>(banco().from("erp_contas_receber").select("id, centro_custo_id, contrato_id, status, valor, valor_recebido, vencimento, data_recebimento")),
+    lerTitulosMargem(),
     ler<any>(banco().from("erp_custos_pessoal").select("competencia, salario, encargos, beneficios, status, erp_rateios(centro_custo_id, percentual)").eq("status", "fechado")),
-    ler<any>(banco().from("erp_despesas").select("centro_custo_id, competencia, tipo, valor, erp_contas_pagar(status)")),
+    ler<any>(banco().from("erp_despesas").select("centro_custo_id, competencia, tipo, categoria, valor, erp_contas_pagar(status)")),
   ]);
+  const { rows: titulos, centroNoTitulo } = titulosMargem;
   const pessoal = custos.flatMap((custo) => {
     const total = cents(custo.salario) + cents(custo.encargos) + cents(custo.beneficios);
     const linhas = Array.isArray(custo.erp_rateios) ? custo.erp_rateios : [];
     return linhas.map((linha: any) => ({
       centroId: linha.centro_custo_id as string,
-      competencia: dia(custo.competencia),
+      competencia: diaMargem(custo.competencia),
       valor: valorRateado(total, percentToBp(linha.percentual)),
     }));
   });
   const despesasNorma = despesas.map((row) => ({
     centroId: row.centro_custo_id as string,
-    competencia: dia(row.competencia),
+    competencia: diaMargem(row.competencia),
     tipo: row.tipo as "operacional" | "financeira",
+    categoria: typeof row.categoria === "string" ? row.categoria : undefined,
     valor: cents(row.valor),
     cancelada: um<{ status: string }>(row.erp_contas_pagar)?.status === "cancelada",
   }));
   const titulosNorma = titulos.map((row) => ({
     id: String(row.id),
-    centroId: typeof row.centro_custo_id === "string" ? row.centro_custo_id : null,
+    centroId: centroNoTitulo && typeof row.centro_custo_id === "string" ? row.centro_custo_id : null,
     contratoId: typeof row.contrato_id === "string" ? row.contrato_id : null,
     status: row.status as TituloStatus,
     valor: cents(row.valor),
     valorRecebido: row.valor_recebido == null ? null : cents(row.valor_recebido),
-    vencimento: diaOu(row.vencimento) ?? "",
-    dataRecebimento: diaOu(row.data_recebimento),
+    vencimento: diaMargemOu(row.vencimento) ?? "",
+    dataRecebimento: diaMargemOu(row.data_recebimento),
   }));
   const indiretos = centros.filter((centro) => centro.tipo === "indireto");
   const nomes = new Map<string, string>(centros.map((centro) => [centro.id as string, centro.nome as string]));
   const painel = comporMargem({
     inicio,
     fim,
+    centroNoTitulo,
     contratos: contratos.map((contrato) => ({
       id: contrato.id as string,
       centroId: typeof contrato.centro_custo_id === "string" ? contrato.centro_custo_id : null,
@@ -1325,6 +1356,7 @@ export async function carregarMargem(inicio: string, fim: string) {
     avulsos,
     despesaFinanceira: painel.despesaFinanceira,
     receitaJuros: painel.receitaJuros,
+    avisoCentro: centroNoTitulo ? null : AVISO_MARGEM_SEM_CENTRO,
   };
 }
 

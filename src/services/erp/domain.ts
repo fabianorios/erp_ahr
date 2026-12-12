@@ -98,6 +98,8 @@ export function mascaraDocumento(valor: string): string {
 
 export const MENSAGEM_PESSOAS = "Falta o cadastro único de pessoas. Cole sql/pessoas.sql no projeto do ERP.";
 export const MENSAGEM_RATEIO_PESSOAL = "Falta guardar o nome e o código do centro no rateio. Cole sql/pessoal-rateio.sql no projeto do ERP.";
+export const AVISO_MARGEM_SEM_CENTRO =
+  "A receita avulsa não se reparte por centro enquanto sql/titulos-centro.sql ou sql/titulos-grupo.sql não estiver aplicado neste projeto.";
 
 export function estruturaPessoasAusente(message: string): boolean {
   const falta = /schema cache|could not find|does not exist|42703|PGRST200|PGRST204/i.test(message);
@@ -107,6 +109,29 @@ export function estruturaPessoasAusente(message: string): boolean {
 export function rateioPessoalAusente(message: string): boolean {
   const falta = /schema cache|could not find|does not exist|42703|PGRST204/i.test(message);
   return falta && /centro_nome|centro_codigo/i.test(message);
+}
+
+export function centroDoTituloAusente(error: { message?: string; code?: string } | null): boolean {
+  const message = error?.message ?? "";
+  if (!message) return false;
+  const falta = error?.code === "42703" || error?.code === "PGRST204" || /schema cache|could not find|does not exist/i.test(message);
+  return falta && /centro_custo_id/i.test(message);
+}
+
+export function diaCalendario(value: string): string {
+  const match = /^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/.exec(value.trim());
+  if (!match) throw new DomainError("Data inválida.");
+  return assertData(match[1], "Data");
+}
+
+export function mesEmSaoPaulo(agora = new Date()): string {
+  const dia = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(agora);
+  return dia.slice(0, 7);
 }
 
 export function percentToBp(value: string | number): number {
@@ -1750,8 +1775,14 @@ function assertPeriodo(inicio: string, fim: string): { inicio: string; fim: stri
 
 function diaNoPeriodo(data: string | null, inicio: string, fim: string): boolean {
   if (!data) return false;
-  const dia = data.slice(0, 10);
+  const dia = diaCalendario(data);
   return dia >= inicio && dia <= fim;
+}
+
+function contaComoFinanceira(despesa: { tipo: "operacional" | "financeira"; categoria?: string; cancelada: boolean }): boolean {
+  if (despesa.cancelada || despesa.tipo !== "financeira") return false;
+  if (!despesa.categoria) return true;
+  return (CATEGORIAS_FINANCEIRAS as readonly string[]).includes(despesa.categoria);
 }
 
 export function tituloContaNaMargem(
@@ -1771,7 +1802,7 @@ export function margemDoCentro(input: {
   fim: string;
   titulos: { centroId: string | null; status: TituloStatus; valor: Cents; vencimento: string; dataRecebimento: string | null }[];
   pessoal: { centroId: string; competencia: string; valor: Cents }[];
-  despesas: { centroId: string; competencia: string; tipo: "operacional" | "financeira"; valor: Cents; cancelada: boolean }[];
+  despesas: { centroId: string; competencia: string; tipo: "operacional" | "financeira"; categoria?: string; valor: Cents; cancelada: boolean }[];
 }): { receita: Cents; pessoal: Cents; operacional: Cents; margem: Cents } {
   const periodo = assertPeriodo(input.inicio, input.fim);
   const receita = input.titulos
@@ -1793,13 +1824,13 @@ export function margemDoCentro(input: {
 }
 
 export function despesaFinanceiraDoPeriodo(
-  despesas: { competencia: string; tipo: "operacional" | "financeira"; valor: Cents; cancelada: boolean }[],
+  despesas: { competencia: string; tipo: "operacional" | "financeira"; categoria?: string; valor: Cents; cancelada: boolean }[],
   inicio: string,
   fim: string,
 ): Cents {
   const periodo = assertPeriodo(inicio, fim);
   return despesas
-    .filter((despesa) => diaNoPeriodo(despesa.competencia, periodo.inicio, periodo.fim) && despesa.tipo === "financeira" && !despesa.cancelada)
+    .filter((despesa) => diaNoPeriodo(despesa.competencia, periodo.inicio, periodo.fim) && contaComoFinanceira(despesa))
     .reduce((acc, despesa) => acc + despesa.valor, 0);
 }
 
@@ -1823,7 +1854,8 @@ export function comporMargem(input: {
   centrosIndiretos: string[];
   titulos: TituloMargem[];
   pessoal: { centroId: string; competencia: string; valor: Cents }[];
-  despesas: { centroId: string; competencia: string; tipo: "operacional" | "financeira"; valor: Cents; cancelada: boolean }[];
+  despesas: { centroId: string; competencia: string; tipo: "operacional" | "financeira"; categoria?: string; valor: Cents; cancelada: boolean }[];
+  centroNoTitulo?: boolean;
 }): {
   contratos: { id: string; receita: Cents; pessoal: Cents; operacional: Cents; margem: Cents }[];
   overhead: { centroId: string; receita: Cents; pessoal: Cents; operacional: Cents; margem: Cents }[];
@@ -1832,6 +1864,7 @@ export function comporMargem(input: {
   receitaJuros: Cents;
 } {
   const periodo = assertPeriodo(input.inicio, input.fim);
+  const centroNoTitulo = input.centroNoTitulo !== false;
   const noPeriodo = input.titulos.filter((titulo) => tituloContaNaMargem(titulo, periodo.inicio, periodo.fim));
   const usados = new Set<string>();
   const receitaPorContrato = new Map<string, Cents>(input.contratos.map((contrato) => [contrato.id, 0]));
@@ -1844,15 +1877,17 @@ export function comporMargem(input: {
   }
 
   const contratoDoCentro = new Map<string, string>();
-  for (const contrato of input.contratos) {
-    if (contrato.centroId && !contratoDoCentro.has(contrato.centroId)) contratoDoCentro.set(contrato.centroId, contrato.id);
-  }
-  for (const titulo of noPeriodo) {
-    if (usados.has(titulo.id) || !titulo.centroId) continue;
-    const contratoId = contratoDoCentro.get(titulo.centroId);
-    if (!contratoId) continue;
-    usados.add(titulo.id);
-    receitaPorContrato.set(contratoId, (receitaPorContrato.get(contratoId) ?? 0) + titulo.valor);
+  if (centroNoTitulo) {
+    for (const contrato of input.contratos) {
+      if (contrato.centroId && !contratoDoCentro.has(contrato.centroId)) contratoDoCentro.set(contrato.centroId, contrato.id);
+    }
+    for (const titulo of noPeriodo) {
+      if (usados.has(titulo.id) || !titulo.centroId) continue;
+      const contratoId = contratoDoCentro.get(titulo.centroId);
+      if (!contratoId) continue;
+      usados.add(titulo.id);
+      receitaPorContrato.set(contratoId, (receitaPorContrato.get(contratoId) ?? 0) + titulo.valor);
+    }
   }
 
   const indiretos = new Set(input.centrosIndiretos);
@@ -1861,11 +1896,11 @@ export function comporMargem(input: {
   for (const titulo of noPeriodo) {
     if (usados.has(titulo.id)) continue;
     usados.add(titulo.id);
-    if (titulo.centroId && indiretos.has(titulo.centroId)) {
+    if (centroNoTitulo && titulo.centroId && indiretos.has(titulo.centroId)) {
       receitaOverhead.set(titulo.centroId, (receitaOverhead.get(titulo.centroId) ?? 0) + titulo.valor);
       continue;
     }
-    const chave = titulo.centroId ?? "";
+    const chave = centroNoTitulo ? (titulo.centroId ?? "") : "";
     avulsoMap.set(chave, (avulsoMap.get(chave) ?? 0) + titulo.valor);
   }
 

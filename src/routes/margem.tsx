@@ -2,10 +2,11 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { AvisoConsulta, Campo, TituloPagina, dataBr, fimDoMes, mesAtual, reais } from "@/components/erp/apresentacao";
+import { AvisoConsulta, Campo, TituloPagina, dataBr, fimDoMes, reais } from "@/components/erp/apresentacao";
 import { carregarMargem, type LinhaMargem } from "@/services/erp/api";
+import { mesEmSaoPaulo } from "@/services/erp/domain";
 
-function Tabela({ linhas }: { linhas: LinhaMargem[] }) {
+function Tabela({ linhas, soReceita = false }: { linhas: LinhaMargem[]; soReceita?: boolean }) {
   if (linhas.length === 0) return <p className="text-sm text-muted-foreground">Nada neste período.</p>;
   return (
     <div className="overflow-x-auto">
@@ -14,9 +15,9 @@ function Tabela({ linhas }: { linhas: LinhaMargem[] }) {
           <tr className="border-b text-left text-muted-foreground">
             <th className="py-2 pr-3 font-medium">Nome</th>
             <th className="py-2 pr-3 font-medium">Receita</th>
-            <th className="py-2 pr-3 font-medium">Pessoal</th>
-            <th className="py-2 pr-3 font-medium">Operacional</th>
-            <th className="py-2 font-medium">Margem</th>
+            {!soReceita && <th className="py-2 pr-3 font-medium">Pessoal</th>}
+            {!soReceita && <th className="py-2 pr-3 font-medium">Operacional</th>}
+            {!soReceita && <th className="py-2 font-medium">Margem</th>}
           </tr>
         </thead>
         <tbody>
@@ -24,9 +25,9 @@ function Tabela({ linhas }: { linhas: LinhaMargem[] }) {
             <tr key={linha.chave} className="border-b">
               <td className="py-2 pr-3">{linha.nome}</td>
               <td className="py-2 pr-3">{reais(linha.receita)}</td>
-              <td className="py-2 pr-3">{reais(linha.pessoal)}</td>
-              <td className="py-2 pr-3">{reais(linha.operacional)}</td>
-              <td className="py-2 font-medium">{reais(linha.margem)}</td>
+              {!soReceita && <td className="py-2 pr-3">{reais(linha.pessoal)}</td>}
+              {!soReceita && <td className="py-2 pr-3">{reais(linha.operacional)}</td>}
+              {!soReceita && <td className="py-2 font-medium">{reais(linha.margem)}</td>}
             </tr>
           ))}
         </tbody>
@@ -36,8 +37,9 @@ function Tabela({ linhas }: { linhas: LinhaMargem[] }) {
 }
 
 export function MargemPage() {
-  const [inicio, setInicio] = useState(`${mesAtual()}-01`);
-  const [fim, setFim] = useState(fimDoMes(mesAtual()));
+  const mes = mesEmSaoPaulo();
+  const [inicio, setInicio] = useState(`${mes}-01`);
+  const [fim, setFim] = useState(fimDoMes(mes));
   const completo = Boolean(inicio && fim);
   const ordem = completo && fim >= inicio;
   const painel = useQuery({
@@ -50,7 +52,7 @@ export function MargemPage() {
     <div className="space-y-6">
       <TituloPagina
         titulo="Margem do contrato"
-        descricao="No período, a receita soma os títulos previstos e faturados pelo vencimento e os recebidos pela data do recebimento, pelo valor do título. Título já ligado ao contrato entra só nessa linha. Cancelado fica de fora. Pessoal fechado e despesa operacional entram quando a competência cai no período. Juro, tarifa, IOF e excedente de recebimento ficam fora dessa conta."
+        descricao="No período, inclusive, a receita soma os títulos previstos e faturados pelo vencimento e os recebidos pela data do recebimento, pelo valor do título. Título ligado ao contrato entra só nessa linha. O que sobra em centro indireto vai para o overhead. O restante fica em contas a receber fora do contrato, só com receita. Cancelado fica de fora. Pessoal lançado no centro e despesa operacional entram pela competência. Juros, tarifa bancária, IOF e o excedente recebido ficam no rodapé, fora da margem."
       />
       <div className="flex flex-wrap gap-4">
         <Campo label="Data início">
@@ -66,6 +68,7 @@ export function MargemPage() {
         <p className="text-sm text-muted-foreground">Informe a data início e a data fim.</p>
       )}
       {completo && !ordem && <p className="text-sm text-destructive">O fim do período não pode ser antes do início.</p>}
+      {painel.data?.avisoCentro && <p className="text-sm text-muted-foreground">{painel.data.avisoCentro}</p>}
       <AvisoConsulta erro={painel.error} />
       <Card>
         <CardContent className="py-4 space-y-3">
@@ -76,7 +79,7 @@ export function MargemPage() {
       <Card>
         <CardContent className="py-4 space-y-3">
           <h2 className="font-medium">Contas a receber fora do contrato</h2>
-          <Tabela linhas={painel.data?.avulsos ?? []} />
+          <Tabela linhas={painel.data?.avulsos ?? []} soReceita />
         </CardContent>
       </Card>
       <Card>
@@ -89,8 +92,9 @@ export function MargemPage() {
         <Card>
           <CardContent className="py-4">
             <h2 className="font-medium">Resultado financeiro da empresa</h2>
-            <p className="text-sm mt-2">Despesas financeiras {reais(painel.data.despesaFinanceira)}</p>
-            <p className="text-sm">Excedente recebido sobre o título {reais(painel.data.receitaJuros)}</p>
+            <p className="text-sm text-muted-foreground mt-1">Fora da margem operacional.</p>
+            <p className="text-sm mt-2">Despesas financeiras (juros, tarifa bancária e IOF) {reais(painel.data.despesaFinanceira)}</p>
+            <p className="text-sm">Excedente recebido acima do valor do título {reais(painel.data.receitaJuros)}</p>
           </CardContent>
         </Card>
       )}
