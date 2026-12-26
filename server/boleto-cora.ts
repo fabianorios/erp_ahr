@@ -723,7 +723,7 @@ function erroOperacaoCora(status: number, body: string, acao: "vencimento" | "ca
   throw new DomainError(detalhe ? `A Cora não alterou o vencimento: ${detalhe}` : "A Cora não alterou o vencimento.");
 }
 
-async function consultarFaturaCora(faturaId: string): Promise<unknown> {
+export async function consultarFaturaCora(faturaId: string): Promise<unknown> {
   const cfg = configCora();
   const resposta = await comToken(cfg, (acesso) =>
     httpsComCert({

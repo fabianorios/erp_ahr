@@ -6,6 +6,9 @@ export const PRODUTOS_PORTAL = {
   receita_cpf: "CPF — situação cadastral",
   sintegra: "Sintegra",
   serasa: "Serasa",
+  spc: "SPC",
+  boa_vista: "Boa Vista",
+  quod: "Quod",
   protestos: "Protestos",
 } as const;
 
@@ -15,6 +18,7 @@ export type ProdutoConfigurado = {
   produto: ProdutoPortal;
   preco_centavos: number;
   limite_mensal_centavos?: number | null;
+  usar_preco_padrao?: boolean;
 };
 
 export type FaturamentoPortal = {
@@ -26,6 +30,7 @@ export type FaturamentoPortal = {
   contato_cobranca?: string | null;
   emissao?: "automatica" | "aprovacao";
   centro_custo?: string | null;
+  nfse?: "manual" | "pagamento" | "consumo";
 };
 
 export type ConfiguracaoPortal = {
@@ -34,6 +39,11 @@ export type ConfiguracaoPortal = {
   produtos: ProdutoConfigurado[];
   limite_mensal_centavos: number | null;
   faturamento: FaturamentoPortal;
+  permitir_nao_cadastrados?: boolean;
+  mensalidade_centavos?: number;
+  franquias?: Partial<Record<ProdutoPortal, number>>;
+  limite_diario_centavos?: number | null;
+  alerta_saldo_centavos?: number | null;
 };
 
 export type EventoPortal = Omit<ConfiguracaoPortal, "vigente_desde"> & {
@@ -97,7 +107,7 @@ export function dataValida(v: unknown): v is string {
 
 /** vigente_desde nulo significa aplicação imediata, com o horário do servidor. */
 export function validarConfiguracaoPortal(bruto: unknown, agora = new Date()): Omit<ConfiguracaoPortal, "vigente_desde"> & { vigente_desde: string } {
-  const c = exigirObjeto(bruto, ["vigente_desde", "ativo", "produtos", "limite_mensal_centavos", "faturamento"], "Configuração");
+  const c = exigirObjeto(bruto, ["vigente_desde", "ativo", "produtos", "limite_mensal_centavos", "faturamento", "permitir_nao_cadastrados", "mensalidade_centavos", "franquias", "limite_diario_centavos", "alerta_saldo_centavos"], "Configuração");
   if (typeof c.ativo !== "boolean") throw new DomainError("Informe se o portal está ativo ou suspenso.");
 
   let vigente = agora.toISOString();
@@ -112,7 +122,7 @@ export function validarConfiguracaoPortal(bruto: unknown, agora = new Date()): O
   }
   const vistos = new Set<string>();
   const produtos: ProdutoConfigurado[] = c.produtos.map((item) => {
-    const p = exigirObjeto(item, ["produto", "preco_centavos", "limite_mensal_centavos"], "Consulta");
+    const p = exigirObjeto(item, ["produto", "preco_centavos", "limite_mensal_centavos", "usar_preco_padrao"], "Consulta");
     if (typeof p.produto !== "string" || !Object.hasOwn(PRODUTOS_PORTAL, p.produto) || vistos.has(p.produto)) {
       throw new DomainError("Tipo de consulta inválido ou repetido.");
     }
@@ -122,6 +132,10 @@ export function validarConfiguracaoPortal(bruto: unknown, agora = new Date()): O
       produto,
       preco_centavos: dinheiro(p.preco_centavos, `Preço de ${PRODUTOS_PORTAL[produto]}`),
     };
+    if (p.usar_preco_padrao !== undefined) {
+      if (typeof p.usar_preco_padrao !== "boolean") throw new DomainError("Origem do preço inválida.");
+      if (p.usar_preco_padrao) resultado.usar_preco_padrao = true;
+    }
     if (p.limite_mensal_centavos != null) {
       resultado.limite_mensal_centavos = dinheiro(p.limite_mensal_centavos, `Limite de ${PRODUTOS_PORTAL[produto]}`);
     }
@@ -131,7 +145,7 @@ export function validarConfiguracaoPortal(bruto: unknown, agora = new Date()): O
   const limite = c.limite_mensal_centavos === null ? null : dinheiro(c.limite_mensal_centavos, "Limite mensal");
   const b = exigirObjeto(c.faturamento, [
     "modalidade", "meio", "limite_credito_centavos", "dia_fechamento", "dia_vencimento",
-    "contato_cobranca", "emissao", "centro_custo",
+    "contato_cobranca", "emissao", "centro_custo", "nfse",
   ], "Faturamento");
   if (b.modalidade !== "pre_pago" && b.modalidade !== "pos_pago") throw new DomainError("Escolha faturamento pré-pago ou pós-pago.");
   if (b.meio !== "pix" && b.meio !== "boleto") throw new DomainError("Escolha Pix ou boleto.");
@@ -166,7 +180,31 @@ export function validarConfiguracaoPortal(bruto: unknown, agora = new Date()): O
     faturamento.emissao = b.emissao;
   }
 
-  return { vigente_desde: vigente, ativo: c.ativo, produtos, limite_mensal_centavos: limite, faturamento };
+  if (b.nfse !== undefined) {
+    if (b.nfse !== "manual" && b.nfse !== "pagamento" && b.nfse !== "consumo") throw new DomainError("Momento de emissão da NFS-e inválido.");
+    faturamento.nfse = b.nfse;
+  }
+  const adicionais: Partial<Omit<ConfiguracaoPortal, "vigente_desde">> = {};
+  if (c.permitir_nao_cadastrados !== undefined) {
+    if (typeof c.permitir_nao_cadastrados !== "boolean") throw new DomainError("Permissão para documentos não cadastrados inválida.");
+    adicionais.permitir_nao_cadastrados = c.permitir_nao_cadastrados;
+  }
+  if (c.mensalidade_centavos !== undefined) adicionais.mensalidade_centavos = dinheiro(c.mensalidade_centavos, "Mensalidade");
+  for (const k of ["limite_diario_centavos", "alerta_saldo_centavos"] as const) {
+    if (c[k] !== undefined) adicionais[k] = c[k] === null ? null : dinheiro(c[k], k === "limite_diario_centavos" ? "Limite diário" : "Alerta de saldo");
+  }
+  if (c.franquias !== undefined) {
+    if (!objeto(c.franquias)) throw new DomainError("Franquias inválidas.");
+    const franquias: Partial<Record<ProdutoPortal, number>> = {};
+    for (const [produto, quantidade] of Object.entries(c.franquias)) {
+      if (!Object.hasOwn(PRODUTOS_PORTAL, produto) || typeof quantidade !== "number" || !Number.isSafeInteger(quantidade) || quantidade < 0 || quantidade > 1_000_000) {
+        throw new DomainError("A franquia deve ser uma quantidade inteira de consultas, igual ou maior que zero.");
+      }
+      franquias[produto as ProdutoPortal] = quantidade;
+    }
+    adicionais.franquias = franquias;
+  }
+  return { vigente_desde: vigente, ativo: c.ativo, produtos, limite_mensal_centavos: limite, faturamento, ...adicionais };
 }
 
 export function lerValorPortal(texto: string, nome: string): number {

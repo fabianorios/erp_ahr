@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { supabase } from "@/integrations/supabase/client";
+import { PortalCobrancas, requisitarCobrancas } from "@/components/erp/portal-cobrancas";
 import { formatBrl } from "@/services/erp/domain";
 import {
   PRODUTOS_PORTAL,
@@ -20,10 +21,15 @@ const produtos = Object.keys(PRODUTOS_PORTAL) as ProdutoPortal[];
 const classeSelect = "flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
 
 type Formulario = {
+  naoCadastrados: boolean;
+  mensalidade: string;
+  diario: string;
+  alerta: string;
+  nfse: "manual" | "pagamento" | "consumo";
   ativo: boolean;
   agendado: boolean;
   vigente: string;
-  produtos: Record<ProdutoPortal, { liberado: boolean; preco: string; limite: string }>;
+  produtos: Record<ProdutoPortal, { liberado: boolean; preco: string; limite: string; franquia: string; padrao: boolean }>;
   limite: string;
   modalidade: "pre_pago" | "pos_pago";
   meio: "pix" | "boleto";
@@ -55,6 +61,11 @@ function formularioDe(evento: EventoPortal | undefined, email: string): Formular
   const b = evento?.faturamento;
   const agendado = Boolean(evento && Date.parse(evento.vigente_desde) > Date.now());
   return {
+    naoCadastrados: evento?.permitir_nao_cadastrados ?? false,
+    mensalidade: evento?.mensalidade_centavos ? valorTexto(evento.mensalidade_centavos) : "",
+    diario: valorTexto(evento?.limite_diario_centavos),
+    alerta: valorTexto(evento?.alerta_saldo_centavos),
+    nfse: b?.nfse ?? "manual",
     ativo: evento?.ativo ?? false,
     agendado,
     vigente: agendado && evento ? horarioBrasilia(evento.vigente_desde) : "",
@@ -64,6 +75,8 @@ function formularioDe(evento: EventoPortal | undefined, email: string): Formular
         liberado: Boolean(item),
         preco: valorTexto(item?.preco_centavos),
         limite: valorTexto(item?.limite_mensal_centavos),
+        franquia: evento?.franquias?.[p] ? String(evento.franquias[p]) : "",
+        padrao: item?.usar_preco_padrao === true,
       }];
     })) as Formulario["produtos"],
     limite: valorTexto(evento?.limite_mensal_centavos),
@@ -106,8 +119,23 @@ function configuracaoDe(f: Formulario, anterior?: EventoPortal): ConfiguracaoPor
   }
   if (f.contato.trim()) faturamento.contato_cobranca = f.contato.trim();
   if (f.centro) faturamento.centro_custo = f.centro;
+  faturamento.nfse = f.nfse;
+
+  const franquias: Partial<Record<ProdutoPortal, number>> = {};
+  for (const p of produtos) {
+    const t = f.produtos[p].franquia.trim();
+    if (!f.produtos[p].liberado || !t) continue;
+    const n = Number(t);
+    if (!Number.isInteger(n) || n < 0 || n > 1_000_000) throw new Error(`Franquia de ${PRODUTOS_PORTAL[p]}: informe uma quantidade inteira.`);
+    if (n > 0) franquias[p] = n;
+  }
 
   return {
+    permitir_nao_cadastrados: f.naoCadastrados,
+    mensalidade_centavos: f.mensalidade.trim() ? lerValorPortal(f.mensalidade, "Mensalidade") : 0,
+    franquias,
+    limite_diario_centavos: limite(f.diario, "Limite diário"),
+    alerta_saldo_centavos: limite(f.alerta, "Alerta de saldo"),
     vigente_desde: vigente,
     ativo: f.ativo,
     produtos: produtos.filter((p) => f.produtos[p].liberado).map((p) => {
@@ -115,7 +143,8 @@ function configuracaoDe(f: Formulario, anterior?: EventoPortal): ConfiguracaoPor
       const limiteProduto = limite(item.limite, `Limite de ${PRODUTOS_PORTAL[p]}`);
       return {
         produto: p,
-        preco_centavos: lerValorPortal(item.preco, `Preço de ${PRODUTOS_PORTAL[p]}`),
+        preco_centavos: item.padrao && !item.preco.trim() ? 0 : lerValorPortal(item.preco, `Preço de ${PRODUTOS_PORTAL[p]}`),
+        ...(item.padrao ? { usar_preco_padrao: true } : {}),
         ...(limiteProduto !== null ? { limite_mensal_centavos: limiteProduto } : {}),
       };
     }),
@@ -189,7 +218,29 @@ export function PortalConsultas({ clienteId, email }: { clienteId: string; email
       </Card>
     );
   }
-  return <Configuracao inicial={consulta.data} clienteId={clienteId} email={email} />;
+  return <AbasPortal inicial={consulta.data} clienteId={clienteId} email={email} />;
+}
+
+function AbasPortal({ inicial, clienteId, email }: { inicial: RespostaPortal; clienteId: string; email: string }) {
+  const [aba, setAba] = useState<"configuracao" | "cobrancas">("configuracao");
+  const [revisao, setRevisao] = useState(0);
+  const qc = useQueryClient();
+  return (
+    <div className="grid min-w-0 gap-4">
+      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Portal de consultas">
+        <Button type="button" role="tab" aria-selected={aba === "configuracao"} variant={aba === "configuracao" ? "default" : "outline"} onClick={() => setAba("configuracao")}>Configuração</Button>
+        <Button type="button" role="tab" aria-selected={aba === "cobrancas"} variant={aba === "cobrancas" ? "default" : "outline"} onClick={() => setAba("cobrancas")}>Cobranças e consumo</Button>
+      </div>
+      <div hidden={aba !== "configuracao"}>
+        <Configuracao key={revisao} inicial={qc.getQueryData<RespostaPortal>(["erp", "portal-consultas", clienteId]) ?? inicial} clienteId={clienteId} email={email} />
+      </div>
+      {aba === "cobrancas" && <PortalCobrancas clienteId={clienteId} onConfiguracaoAlterada={async () => {
+        const novos = await requisitar(clienteId);
+        qc.setQueryData(["erp", "portal-consultas", clienteId], novos);
+        setRevisao((r) => r + 1);
+      }} />}
+    </div>
+  );
 }
 
 function Configuracao({ inicial, clienteId, email }: { inicial: RespostaPortal; clienteId: string; email: string }) {
@@ -200,6 +251,15 @@ function Configuracao({ inicial, clienteId, email }: { inicial: RespostaPortal; 
   const [ocupado, setOcupado] = useState(false);
   const [erro, setErro] = useState("");
   const [conflito, setConflito] = useState(false);
+  const precos = useQuery({
+    queryKey: ["erp", "portal-precos", clienteId],
+    queryFn: async () => (await requisitarCobrancas(clienteId)).precos,
+    retry: false,
+  });
+  const precoPadrao = (p: ProdutoPortal): number | undefined => {
+    const item = precos.data?.find((x) => x.produto === p);
+    return item ? Number(item.preco_centavos) : undefined;
+  };
   const atual = dados.historico[0];
   const alterado = JSON.stringify(form) !== original;
 
@@ -306,6 +366,10 @@ function Configuracao({ inicial, clienteId, email }: { inicial: RespostaPortal; 
                   </Rotulo>
                 )}
               </div>
+              <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" className="mt-0.5 h-4 w-4" checked={form.naoCadastrados} onChange={(e) => mudar("naoCadastrados", e.target.checked)} />
+                Permitir consultas de CPF e CNPJ ainda não cadastrados no Acesys
+              </label>
             </CardContent>
           </Card>
 
@@ -315,29 +379,61 @@ function Configuracao({ inicial, clienteId, email }: { inicial: RespostaPortal; 
                 <h2 className="text-lg font-semibold">Consultas, preços e limites</h2>
                 <p className="text-sm text-muted-foreground">Marque as consultas liberadas para este cliente. Deixe um limite vazio para não limitar o gasto. Os limites são mensais.</p>
               </div>
-              <div className="hidden grid-cols-[1.5fr_1fr_1fr] gap-3 border-b pb-2 text-sm font-medium md:grid">
-                <span>Consulta</span><span>Preço por consulta (R$)</span><span>Limite mensal (R$)</span>
+              <div className="hidden grid-cols-[1.4fr_1fr_1.2fr_1fr_0.8fr] gap-3 border-b pb-2 text-sm font-medium lg:grid">
+                <span>Consulta</span><span>Origem do preço</span><span>Preço por consulta (R$)</span><span>Limite mensal (R$)</span><span>Franquia mensal</span>
               </div>
-              <div className="grid gap-3 md:gap-0">
+              <div className="grid gap-3 lg:gap-0">
                 {produtos.map((p) => {
                   const item = form.produtos[p];
+                  const padrao = precoPadrao(p);
                   return (
-                    <div key={p} className="grid grid-cols-2 items-center gap-3 rounded-lg border p-3 md:grid-cols-[1.5fr_1fr_1fr] md:rounded-none md:border-0 md:border-b md:px-0 md:py-2">
-                      <label className="col-span-2 flex items-center gap-2 text-sm font-medium md:col-span-1">
-                        <input type="checkbox" className="h-4 w-4" checked={item.liberado} onChange={(e) => mudarProduto(p, { liberado: e.target.checked })} />
+                    <div key={p} className="grid grid-cols-2 items-center gap-3 rounded-lg border p-3 lg:grid-cols-[1.4fr_1fr_1.2fr_1fr_0.8fr] lg:rounded-none lg:border-0 lg:border-b lg:px-0 lg:py-2">
+                      <label className="col-span-2 flex items-center gap-2 text-sm font-medium lg:col-span-1">
+                        <input type="checkbox" className="h-4 w-4" checked={item.liberado} onChange={(e) => {
+                          const liberado = e.target.checked;
+                          if (liberado && !item.preco.trim() && padrao !== undefined) {
+                            mudarProduto(p, { liberado, padrao: true, preco: valorTexto(padrao) });
+                          } else mudarProduto(p, { liberado });
+                        }} />
                         {PRODUTOS_PORTAL[p]}
                       </label>
                       <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">
-                        <span className="md:sr-only">Preço (R$)</span>
-                        <Input aria-label={`Preço de ${PRODUTOS_PORTAL[p]}`} inputMode="decimal" placeholder="0,00" disabled={!item.liberado} value={item.preco} onChange={(e) => mudarProduto(p, { preco: e.target.value })} />
+                        <span className="lg:sr-only">Origem do preço</span>
+                        <select aria-label={`Origem do preço de ${PRODUTOS_PORTAL[p]}`} className={classeSelect} disabled={!item.liberado}
+                          value={item.padrao ? "padrao" : "especifico"}
+                          onChange={(e) => mudarProduto(p, e.target.value === "padrao"
+                            ? { padrao: true, preco: valorTexto(padrao) }
+                            : { padrao: false, preco: item.padrao && padrao !== undefined ? valorTexto(padrao) : item.preco })}>
+                          <option value="especifico">Específico</option>
+                          <option value="padrao">Tabela padrão</option>
+                        </select>
                       </label>
                       <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">
-                        <span className="md:sr-only">Limite mensal (R$)</span>
+                        <span className="lg:sr-only">Preço (R$)</span>
+                        <Input aria-label={`Preço de ${PRODUTOS_PORTAL[p]}`} inputMode="decimal" placeholder={item.padrao ? "Sem preço padrão" : "0,00"} disabled={!item.liberado || item.padrao}
+                          value={item.padrao && padrao !== undefined ? valorTexto(padrao) : item.preco}
+                          onChange={(e) => mudarProduto(p, { preco: e.target.value })} />
+                      </label>
+                      <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">
+                        <span className="lg:sr-only">Limite mensal (R$)</span>
                         <Input aria-label={`Limite mensal de ${PRODUTOS_PORTAL[p]}`} inputMode="decimal" placeholder="Sem limite" disabled={!item.liberado} value={item.limite} onChange={(e) => mudarProduto(p, { limite: e.target.value })} />
+                      </label>
+                      <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">
+                        <span className="lg:sr-only">Franquia mensal</span>
+                        <Input aria-label={`Franquia mensal de ${PRODUTOS_PORTAL[p]}`} type="number" min={0} step={1} placeholder="0" disabled={!item.liberado} value={item.franquia} onChange={(e) => mudarProduto(p, { franquia: e.target.value })} />
                       </label>
                     </div>
                   );
                 })}
+              </div>
+              <p className="text-sm text-muted-foreground">A franquia é a quantidade de consultas gratuitas por mês. A tabela padrão é editada em Cobranças e consumo.</p>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <Rotulo texto="Limite diário total do cliente (R$)">
+                  <Input inputMode="decimal" placeholder="Sem limite" value={form.diario} onChange={(e) => mudar("diario", e.target.value)} />
+                </Rotulo>
+                <Rotulo texto="Alertar quando o saldo ficar abaixo de (R$)">
+                  <Input inputMode="decimal" placeholder="Sem alerta" value={form.alerta} onChange={(e) => mudar("alerta", e.target.value)} />
+                </Rotulo>
               </div>
               <div className="md:max-w-sm">
                 <Rotulo texto="Limite mensal total do cliente (R$)">
@@ -383,6 +479,16 @@ function Configuracao({ inicial, clienteId, email }: { inicial: RespostaPortal; 
                   <select className={classeSelect} value={form.emissao} onChange={(e) => mudar("emissao", e.target.value as Formulario["emissao"])}>
                     <option value="aprovacao">Com aprovação do financeiro</option>
                     <option value="automatica">Automática</option>
+                  </select>
+                </Rotulo>
+                <Rotulo texto="Mensalidade (R$)">
+                  <Input inputMode="decimal" placeholder="0,00" value={form.mensalidade} onChange={(e) => mudar("mensalidade", e.target.value)} />
+                </Rotulo>
+                <Rotulo texto="Emissão da NFS-e">
+                  <select className={classeSelect} value={form.nfse} onChange={(e) => mudar("nfse", e.target.value as Formulario["nfse"])}>
+                    <option value="manual">Manual, pelo financeiro</option>
+                    <option value="pagamento">Após a confirmação do pagamento</option>
+                    <option value="consumo">Pelo consumo do período</option>
                   </select>
                 </Rotulo>
                 <Rotulo texto="Centro de custo (opcional)">
@@ -459,6 +565,14 @@ function campos(e: EventoPortal, centros: RespostaPortal["centros"]): Map<string
   mapa.set("Dia de vencimento", b.dia_vencimento ? String(b.dia_vencimento) : "Não informado");
   mapa.set("Contato para cobrança", b.contato_cobranca || "Não informado");
   mapa.set("Emissão da cobrança", b.emissao === "automatica" ? "Automática" : "Com aprovação do financeiro");
+  mapa.set("Documentos não cadastrados", e.permitir_nao_cadastrados ? "Permitidos" : "Não permitidos");
+  mapa.set("Mensalidade", formatBrl(e.mensalidade_centavos ?? 0));
+  mapa.set("Limite diário", dinheiro(e.limite_diario_centavos));
+  mapa.set("Alerta de saldo", dinheiro(e.alerta_saldo_centavos, "Sem alerta"));
+  mapa.set("Franquias mensais", Object.entries(e.franquias ?? {}).filter(([, n]) => Number(n) > 0)
+    .map(([p, n]) => `${PRODUTOS_PORTAL[p as ProdutoPortal]}: ${n}`).join(", ") || "Nenhuma");
+  mapa.set("Preços da tabela padrão", e.produtos.filter((p) => p.usar_preco_padrao).map((p) => PRODUTOS_PORTAL[p.produto]).join(", ") || "Nenhum");
+  mapa.set("Emissão da NFS-e", b.nfse === "pagamento" ? "Após o pagamento" : b.nfse === "consumo" ? "Pelo consumo" : "Manual");
   mapa.set("Centro de custo", b.centro_custo ? centros.find((c) => c.id === b.centro_custo)?.nome ?? b.centro_custo : "Nenhum");
   return mapa;
 }
