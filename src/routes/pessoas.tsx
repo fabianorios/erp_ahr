@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { AvisoConsulta, Campo, CampoDocumento, CamposEndereco, TituloPagina, executar } from "@/components/erp/apresentacao";
+import { PortalConsultas } from "@/components/erp/portal-consultas";
 import { useAuth } from "@/lib/auth-context";
 import { excluirCliente, excluirContato, listarClientes, listarContatos, pessoaVazia, salvarContato, salvarPessoa, type PessoaForm } from "@/services/erp/api";
 import { camposDoCnpj, cnpjParaConsultar, mascaraDocumento, somenteDigitos, type RespostaCnpj } from "@/services/erp/domain";
@@ -17,7 +18,7 @@ function rotuloTipos(pessoa: Pick<PessoaForm, "cliente" | "fornecedor" | "colabo
 }
 
 export function PessoasPage() {
-  const { canEdit } = useAuth();
+  const { canEdit, somentePortal } = useAuth();
   const pessoas = useQuery({ queryKey: ["erp", "clientes"], queryFn: listarClientes });
   const [id, setId] = useState<string | null>(null);
   const [formulario, setFormulario] = useState(false);
@@ -62,7 +63,7 @@ export function PessoasPage() {
               <th className="px-3 py-2 font-medium">Nome</th>
               <th className="px-3 py-2 font-medium">Documento</th>
               <th className="px-3 py-2 font-medium">Tipos</th>
-              {canEdit && <th className="px-3 py-2 font-medium">Ações</th>}
+              {(canEdit || somentePortal) && <th className="px-3 py-2 font-medium">Ações</th>}
             </tr>
           </thead>
           <tbody>
@@ -71,6 +72,11 @@ export function PessoasPage() {
                 <td className="px-3 py-2">{pessoa.nome}</td>
                 <td className="px-3 py-2">{mascaraDocumento(pessoa.documento)}</td>
                 <td className="px-3 py-2">{rotuloTipos(pessoa)}</td>
+                {somentePortal && (
+                  <td className="px-3 py-2">
+                    {pessoa.cliente && <Button variant="outline" size="sm" onClick={() => alterar(pessoa)}>Portal de consultas</Button>}
+                  </td>
+                )}
                 {canEdit && (
                   <td className="px-3 py-2">
                     <div className="flex gap-2">
@@ -112,6 +118,15 @@ function FormularioPessoa({
   onVoltar: () => void;
 }) {
   const qc = useQueryClient();
+  const { portalConsultas, somentePortal } = useAuth();
+  const [aba, setAba] = useState<"cadastro" | "portal">(somentePortal ? "portal" : "cadastro");
+  const [clienteSalvo] = useState(form.cliente);
+  const [portalVisitado, setPortalVisitado] = useState(Boolean(somentePortal));
+  function selecionarAba(proxima: "cadastro" | "portal") {
+    setAba(proxima);
+    if (proxima === "portal") setPortalVisitado(true);
+  }
+  const mostrarPortal = Boolean(id && portalConsultas && clienteSalvo);
   const consultado = useRef("");
   const pedido = useRef(0);
   const [consultando, setConsultando] = useState(false);
@@ -162,11 +177,45 @@ function FormularioPessoa({
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <TituloPagina
-          titulo={id ? "Alterar pessoa" : "Incluir pessoa"}
-          descricao="O CNPJ completa a razão social e o endereço. O CPF fica manual. O CEP preenche logradouro, bairro, cidade e UF."
+          titulo={somentePortal ? "Portal de consultas" : id ? "Alterar pessoa" : "Incluir pessoa"}
+          descricao={somentePortal ? "Consultas liberadas, preços, limites e faturamento deste cliente." : "O CNPJ completa a razão social e o endereço. O CPF fica manual. O CEP preenche logradouro, bairro, cidade e UF."}
         />
         <Button type="button" variant="outline" onClick={onVoltar}>Cancelar</Button>
       </div>
+      {mostrarPortal && !somentePortal && (
+        <div role="tablist" aria-label="Cadastro do cliente" className="flex gap-1 border-b border-border">
+          {(["cadastro", "portal"] as const).map((item) => (
+            <button
+              key={item}
+              id={`aba-${item}`}
+              type="button"
+              role="tab"
+              aria-selected={aba === item}
+              aria-controls={`painel-${item}`}
+              tabIndex={aba === item ? 0 : -1}
+              onClick={() => selecionarAba(item)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") {
+                  e.preventDefault();
+                  const proxima = e.key === "Home" ? "cadastro" : e.key === "End" ? "portal" : item === "cadastro" ? "portal" : "cadastro";
+                  selecionarAba(proxima);
+                  document.getElementById(`aba-${proxima}`)?.focus();
+                }
+              }}
+              className={`-mb-px border-b-2 px-3 py-2 text-sm font-medium ${aba === item ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
+            >
+              {item === "cadastro" ? "Cadastro" : "Portal de consultas"}
+            </button>
+          ))}
+        </div>
+      )}
+      <div
+        id={mostrarPortal ? "painel-cadastro" : undefined}
+        role={mostrarPortal ? "tabpanel" : undefined}
+        aria-labelledby={mostrarPortal ? "aba-cadastro" : undefined}
+        hidden={mostrarPortal && aba !== "cadastro"}
+        className={mostrarPortal && aba !== "cadastro" ? "hidden" : "space-y-6"}
+      >
       <Card>
         <CardContent className="grid gap-3 py-4">
           <Campo label="CPF ou CNPJ">
@@ -238,6 +287,12 @@ function FormularioPessoa({
       {id && form.cliente && <ContatosDoCliente clienteId={id} />}
       {id && !form.cliente && <p className="text-sm text-muted-foreground">Contatos de assinatura ficam disponíveis quando a pessoa é cliente.</p>}
       {!id && <p className="text-sm text-muted-foreground">Salve a pessoa cliente para cadastrar os contatos.</p>}
+      </div>
+      {mostrarPortal && id && (
+        <div id="painel-portal" role="tabpanel" aria-labelledby={somentePortal ? undefined : "aba-portal"} aria-label={somentePortal ? "Portal de consultas" : undefined} hidden={aba !== "portal"}>
+          {(aba === "portal" || portalVisitado) && <PortalConsultas key={id} clienteId={id} email={form.email} />}
+        </div>
+      )}
     </div>
   );
 }

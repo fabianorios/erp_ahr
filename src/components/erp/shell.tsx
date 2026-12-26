@@ -86,7 +86,9 @@ export function Shell({
         <nav aria-label="Menu principal">
           <p className="mb-2 px-2 text-xs font-semibold text-white/40">MENU PRINCIPAL</p>
           <ul>
-            {menu.map((entrada) =>
+            {(papel === "financeiro"
+              ? [{ tipo: "link", href: "/pessoas", rotulo: "Pessoas", icone: "cadastros" } satisfies Entrada]
+              : menu).map((entrada) =>
               entrada.tipo === "link" ? (
                 <li key={entrada.href}>
                   <LinkMenu href={entrada.href} rotulo={entrada.rotulo} icone={entrada.icone} caminho={caminho} />

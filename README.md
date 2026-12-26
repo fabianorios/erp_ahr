@@ -28,3 +28,15 @@ npm install
 npm test
 npm run dev
 ```
+
+## Portal de consultas
+
+Em **Pessoas**, abra um cliente já cadastrado e use a aba **Portal de consultas** para definir consultas liberadas, preços, limites e faturamento pré-pago ou pós-pago. Essa configuração não depende de proposta comercial. Somente os papéis `admin` e `financeiro` podem consultar e alterar essa aba. O papel `financeiro` pode ser atribuído sozinho ou junto com outro papel em `public.user_roles`; sozinho, ele acessa apenas a lista de clientes e a configuração do portal.
+
+Antes de usar:
+
+1. Execute `sql/portal-consultas.sql` no banco do ERP.
+2. Defina no servidor `PORTAL_CONSULTAS_URL`, com o endereço base do portal, e `PORTAL_ERP_SECRET`, com o mesmo segredo de pelo menos 32 caracteres usado pelo portal.
+3. Vincule a empresa no portal ao `clients.id` mostrado na aba.
+
+Cada gravação registra uma versão e seu autor. O servidor envia a configuração assinada para `POST /api/v1/interno/erp/eventos`. Se o envio falhar, a versão fica pendente e o servidor tenta novamente a cada minuto; a aba também permite reenviar manualmente.

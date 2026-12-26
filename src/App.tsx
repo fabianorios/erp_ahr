@@ -28,6 +28,7 @@ export function App() {
   const [pronto, setPronto] = useState(false);
   const [papel, setPapel] = useState("");
   const [nome, setNome] = useState("");
+  const [portalConsultas, setPortalConsultas] = useState(false);
   const [avisoPapel, setAvisoPapel] = useState("");
 
   useEffect(() => {
@@ -56,7 +57,7 @@ export function App() {
       headers: { Authorization: `Bearer ${sessao.access_token}` },
     })
       .then(async (resposta) => {
-        const corpo = (await resposta.json().catch(() => ({}))) as { papel?: string; nome?: string; message?: string };
+        const corpo = (await resposta.json().catch(() => ({}))) as { papel?: string; nome?: string; message?: string; portalConsultas?: boolean };
         if (!ativo) return;
         if (!resposta.ok) {
           setPapel("");
@@ -65,6 +66,7 @@ export function App() {
           return;
         }
         setPapel(corpo.papel ?? "");
+        setPortalConsultas(corpo.portalConsultas === true);
         setNome(corpo.nome ?? "");
         setAvisoPapel("");
       })
@@ -105,9 +107,14 @@ export function App() {
   }
 
   return (
-    <AuthProvider value={{ canEdit: true, email: sessao.user.email ?? "", nome }}>
+    <AuthProvider value={{ canEdit: papel !== "financeiro", email: sessao.user.email ?? "", nome, portalConsultas, somentePortal: papel === "financeiro" }}>
       <Shell email={sessao.user.email ?? ""} papel={papel} onSair={() => void supabase?.auth.signOut()}>
-        <Rotas />
+        {papel === "financeiro" ? (
+          <Routes>
+            <Route path="/pessoas" element={<PessoasPage />} />
+            <Route path="*" element={<Navigate to="/pessoas" replace />} />
+          </Routes>
+        ) : <Rotas />}
       </Shell>
     </AuthProvider>
   );
