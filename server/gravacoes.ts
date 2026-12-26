@@ -123,6 +123,21 @@ export async function executarGravacao(
   bruto: unknown,
 ): Promise<{ id?: string; aviso?: string; erroBoleto?: string; criadas?: number; clientes?: ClienteLista[]; contatos?: ContatoLista[]; titulos?: unknown[] }> {
   const dados = bruto == null ? {} : dadosDe(bruto);
+  const acoesPortal = [
+    "titulo.salvar", "titulo.faturar", "titulo.cancelar", "titulo.excluir", "titulo.baixa",
+    "nfse.salvar", "nfse.anular", "nfse.cancelar", "nfse.emitir",
+    "boleto.salvar", "boleto.status", "boleto.quitar", "boleto.emitir",
+    "boleto.enviar", "boleto.vencimento", "boleto.cancelar", "kit.enviar",
+  ];
+  if (acoesPortal.includes(acao) && typeof dados.tituloId === "string" && /^[0-9a-f-]{36}$/i.test(dados.tituloId)) {
+    const vinculado = await db.from("erp_portal_cobrancas").select("id").eq("titulo_id", dados.tituloId).maybeSingle();
+    if (vinculado.data) {
+      throw new DomainError("Este título pertence ao portal de consultas. Use a aba Portal de consultas no cadastro do cliente.");
+    }
+    if (vinculado.error && !["42P01", "PGRST205"].includes(vinculado.error.code ?? "")) {
+      throw new DomainError("Não foi possível verificar o vínculo do título com o portal de consultas.");
+    }
+  }
   switch (acao) {
     case "cliente.listar":
       return listarClientes(db);

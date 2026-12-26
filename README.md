@@ -40,3 +40,5 @@ Antes de usar:
 3. Vincule a empresa no portal ao `clients.id` mostrado na aba.
 
 Cada gravação registra uma versão e seu autor. O servidor envia a configuração assinada para `POST /api/v1/interno/erp/eventos`. Se o envio falhar, a versão fica pendente e o servidor tenta novamente a cada minuto; a aba também permite reenviar manualmente.
+
+A cobrança completa, incluindo recargas, fechamentos, pagamentos, estornos, NFS-e e margem, está descrita em [docs/portal-cobranca.md](docs/portal-cobranca.md).

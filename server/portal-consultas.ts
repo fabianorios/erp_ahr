@@ -4,6 +4,7 @@ import { DomainError } from "../src/services/erp/domain.ts";
 import {
   idValido,
   objeto,
+  PRODUTOS_PORTAL,
   podeConfigurarPortal,
   validarConfiguracaoPortal,
   type EventoPortal,
@@ -208,6 +209,16 @@ export async function tratarPortalConsultas(
         throw new ErroPortal(400, "Versão inválida.");
       }
       const config = validarConfiguracaoPortal(bruto.configuracao);
+      if (config.produtos.some((p) => p.usar_preco_padrao)) {
+        const padrao = await db.from("erp_portal_precos").select("produto,preco_centavos");
+        bancoFalhou(padrao.error);
+        for (const p of config.produtos) {
+          if (!p.usar_preco_padrao) continue;
+          const preco = (padrao.data ?? []).find((x) => x.produto === p.produto);
+          if (!preco) throw new ErroPortal(400, `Cadastre o preço padrão de ${PRODUTOS_PORTAL[p.produto]} ou informe um preço específico.`);
+          p.preco_centavos = Number(preco.preco_centavos);
+        }
+      }
       const anterior = await ultima(db, clienteId);
       if (config.faturamento.centro_custo) {
         const centro = await db.from("erp_centros_custo").select("id, ativo").eq("id", config.faturamento.centro_custo).maybeSingle();

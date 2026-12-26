@@ -8,6 +8,7 @@ import { executarGravacao } from "./gravacoes.ts";
 import { gerarPdfDaProposta } from "./proposta-pdf.ts";
 import { executarVisita, gerarPdfDaVisita } from "./visitas.ts";
 import { iniciarReenvioPortal, tratarPortalConsultas } from "./portal-consultas.ts";
+import { criarCobrancaPortal } from "./portal-cobranca.ts";
 import { podeConfigurarPortal } from "../src/services/erp/portal-consultas.ts";
 
 const url = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
@@ -23,6 +24,25 @@ if (!url || !anon || !service) {
 
 const publico = createClient(url, anon, { auth: { persistSession: false, autoRefreshToken: false } });
 const admin = createClient(url, service, { auth: { persistSession: false, autoRefreshToken: false } });
+const cobrancaPortal = criarCobrancaPortal(admin);
+
+function lerCorpoBruto(req: import("node:http").IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const partes: Buffer[] = [];
+    let tamanho = 0;
+    req.on("data", (chunk: Buffer) => {
+      tamanho += chunk.length;
+      if (tamanho > 256_000) {
+        reject(new Error("grande"));
+        req.destroy();
+        return;
+      }
+      partes.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(partes).toString("utf8")));
+    req.on("error", reject);
+  });
+}
 
 function json(res: import("node:http").ServerResponse, status: number, corpo: unknown) {
   res.writeHead(status, { "content-type": "application/json" });
@@ -123,7 +143,9 @@ const server = createServer((req, res) => {
       req.resume();
       json(res, 200, { success: true });
       if (aviso) {
-        void tratarAvisoCora(admin, aviso).catch((error) => {
+        void cobrancaPortal.avisoCora(aviso.faturaId).then((tratado) => {
+          if (!tratado) return tratarAvisoCora(admin, aviso);
+        }).catch((error) => {
           const message = error instanceof Error ? error.message : "falha";
           console.error(`Webhook Cora ${aviso.evento} ${aviso.faturaId}: ${message.replace(/\s+/g, " ").slice(0, 180)}`);
         });
@@ -180,6 +202,33 @@ const server = createServer((req, res) => {
       const dados = url === "/api/clientes" ? corpo : pedido.dados;
       const gravado = await gravar(tokenDe(req), acao, dados);
       json(res, gravado.status, gravado.corpo);
+      return;
+    }
+    if (caminho === "/api/integracoes/portal/eventos") {
+      if (req.method !== "POST") {
+        json(res, 405, { message: "Método não permitido." });
+        return;
+      }
+      let bruto: string;
+      try {
+        bruto = await lerCorpoBruto(req);
+      } catch {
+        json(res, 400, { message: "Dados inválidos." });
+        return;
+      }
+      const resultado = await cobrancaPortal.receber(bruto, req.headers["x-integracao-timestamp"], req.headers["x-integracao-assinatura"]);
+      res.setHeader("cache-control", "no-store");
+      json(res, resultado.status, resultado.corpo);
+      return;
+    }
+    const cobrancas = /^\/api\/clientes\/([^/]+)\/portal-cobrancas$/.exec(caminho);
+    if (cobrancas) {
+      const resultado = await cobrancaPortal.tratar(
+        publico, tokenDe(req), req.method ?? "", cobrancas[1],
+        new URL(url, "http://localhost"), () => lerCorpo(req),
+      );
+      res.setHeader("cache-control", "no-store");
+      json(res, resultado.status, resultado.corpo);
       return;
     }
     const portal = /^\/api\/clientes\/([^/]+)\/portal-consultas$/.exec(caminho);
@@ -302,4 +351,15 @@ const server = createServer((req, res) => {
 server.listen(port, "127.0.0.1", () => {
   console.log(`API de acesso em 127.0.0.1:${port}`);
   iniciarReenvioPortal(admin);
+  if (process.env.PORTAL_CONSULTAS_URL && process.env.PORTAL_ERP_SECRET) {
+    let avisou = false;
+    const entregar = () => void cobrancaPortal.entregar().then(() => { avisou = false; }).catch(() => {
+      if (!avisou) console.error("Cobrança do portal: confira se sql/portal-cobranca.sql foi executado.");
+      avisou = true;
+    });
+    setInterval(entregar, 60_000).unref();
+    setInterval(() => void cobrancaPortal.processar().catch(() => {
+      console.error("Cobrança do portal: não foi possível executar a verificação periódica.");
+    }), 5 * 60_000).unref();
+  }
 });

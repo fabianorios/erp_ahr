@@ -578,7 +578,12 @@ async function tituloSalvoParaNota(db: Banco, tituloId: string): Promise<{
   const notas = await db.from("erp_nfse").select("status").eq("conta_receber_id", tituloId);
   if (notas.error) throw new DomainError("Não foi possível ler a NFS-e do título.");
   const informada = (notas.data ?? []).some((nota) => String(nota.status ?? "") === "informada");
-  if (!podeEmitirNfse({ id: String(data.id ?? ""), status: String(data.status ?? ""), nfse: informada ? { status: "informada" } : null })) {
+  let statusNfse = String(data.status ?? "");
+  if (statusNfse === "recebido") {
+    const portal = await db.from("erp_portal_cobrancas").select("id").eq("titulo_id", tituloId).maybeSingle();
+    if (!portal.error && portal.data) statusNfse = "faturado";
+  }
+  if (!podeEmitirNfse({ id: String(data.id ?? ""), status: statusNfse, nfse: informada ? { status: "informada" } : null })) {
     throw new DomainError("Este título não pode emitir NFS-e.");
   }
   const vencimento = String(data.vencimento ?? "").slice(0, 10);
@@ -612,7 +617,11 @@ function gravadorNoTitulo(db: Banco, tituloId: string): {
       const { data, error } = await db.from("erp_contas_receber").update({ numero_nf: numero }).eq("id", tituloId).select("id");
       if (error || !data?.[0]?.id) throw new DomainError("A nota foi autorizada, mas o número não foi gravado no título.");
     },
-    faturar: (id) => base.faturar(id),
+    faturar: async (id) => {
+      const { data } = await db.from("erp_contas_receber").select("status").eq("id", id).maybeSingle();
+      if (data?.status === "recebido") return;
+      await base.faturar(id);
+    },
     inserirNfse: (row) => base.inserirNfse(row),
   };
 }
