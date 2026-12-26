@@ -87,8 +87,13 @@ export function Shell({
           <p className="mb-2 px-2 text-xs font-semibold text-white/40">MENU PRINCIPAL</p>
           <ul>
             {(papel === "financeiro"
-              ? [{ tipo: "link", href: "/pessoas", rotulo: "Pessoas", icone: "cadastros" } satisfies Entrada]
-              : menu).map((entrada) =>
+              ? [
+                  { tipo: "link", href: "/pessoas", rotulo: "Pessoas", icone: "cadastros" } satisfies Entrada,
+                  { tipo: "link", href: "/parametros/portal-consultas", rotulo: "Portal de consultas", icone: "financeiro" } satisfies Entrada,
+                ]
+              : papel === "admin"
+                ? [...menu, { tipo: "link", href: "/parametros/portal-consultas", rotulo: "Portal de consultas", icone: "financeiro" } satisfies Entrada]
+                : menu).map((entrada) =>
               entrada.tipo === "link" ? (
                 <li key={entrada.href}>
                   <LinkMenu href={entrada.href} rotulo={entrada.rotulo} icone={entrada.icone} caminho={caminho} />

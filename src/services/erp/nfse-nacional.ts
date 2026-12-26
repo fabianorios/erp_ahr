@@ -1,5 +1,6 @@
 /** Emissão da NFS-e no Emissor Nacional. Não abre conexão. */
 
+import { aplicarFiscalNaDps, type FiscalNfse } from "./nfse-fiscal.ts";
 import { DomainError, MUNICIPIO_NFSE, assertData, centsToReais, competenciaDoVencimento, formatBrl, reaisToCents, somenteDigitos, type Cents } from "./domain.ts";
 
 export const CODIGO_MUNICIPIO_PRESTADOR = "3548807";
@@ -289,13 +290,13 @@ export function validarPedidoNfse(input: PedidoNfse): PedidoNfseValidado {
   };
 }
 
-export function montarDps(pedido: PedidoNfse): string {
+export function montarDps(pedido: PedidoNfse, fiscal?: FiscalNfse): string {
   const pronto = validarPedidoNfse(pedido);
   const id = idDps(pronto.cMunPrestador, pronto.cnpjPrestador, pronto.serie, pronto.numeroDps);
   const doc = pronto.documento.length === 14 ? "CNPJ" : "CPF";
   const complemento = pronto.complemento.trim();
   const codigoMunicipal = /^\d{3}$/.test(pronto.codigoMunicipal) ? `<cTribMun>${pronto.codigoMunicipal}</cTribMun>` : "";
-  return `<?xml version="1.0" encoding="UTF-8"?>` +
+  const dps = `<?xml version="1.0" encoding="UTF-8"?>` +
     `<DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">` +
     `<infDPS Id="${id}">` +
     `<tpAmb>${pronto.ambiente}</tpAmb>` +
@@ -319,6 +320,7 @@ export function montarDps(pedido: PedidoNfse): string {
     `<trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun>` +
     `<totTrib><pTotTribSN>${pronto.aliquota}</pTotTribSN></totTrib></trib></valores>` +
     `</infDPS></DPS>`;
+  return fiscal ? aplicarFiscalNaDps(dps, fiscal) : dps;
 }
 
 function tag(xmlNota: string, nome: string): string {

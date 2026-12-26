@@ -85,7 +85,7 @@ describe("cobrança do portal de consultas", () => {
     assert.throws(() => validarConfiguracaoPortal({ ...base, faturamento: { ...base.faturamento, nfse: "outro" } }));
   });
 
-  it("registra eventos repetidos e não emite cobranças externas quando desativado", async () => {
+  it("recusa eventos da integração anterior e não emite cobranças externas quando desativado", async () => {
     delete process.env.PORTAL_COBRANCA_HABILITADA;
     const cobrancaId = randomUUID();
     const recebidos = new Map<string, string>();
@@ -131,9 +131,10 @@ describe("cobrança do portal de consultas", () => {
     const e = recarga();
     assert.equal((await enviar(e, false)).status, 401);
     assert.equal(chamadas, 0);
-    assert.equal((await enviar(e)).status, 200);
-    assert.equal((await enviar(e)).corpo.duplicado, true);
-    assert.equal((await enviar({ ...e, valor_centavos: 3000 })).status, 409);
+    for (const antigo of [e, fechamento(), { ...e, tipo: "consumo.resumo" }]) {
+      assert.equal((await enviar(antigo)).status, 410);
+    }
+    assert.equal(chamadas, 0);
     const negado = await servico.tratar(publico, "token", "GET", cliente, new URL("http://localhost/"), async () => ({}));
     assert.equal(negado.status, 403);
 

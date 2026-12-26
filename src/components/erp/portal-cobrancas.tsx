@@ -6,7 +6,10 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { supabase } from "@/integrations/supabase/client";
 import { formatBrl } from "@/services/erp/domain";
-import { PRODUTOS_PORTAL, lerValorPortal, type ProdutoPortal } from "@/services/erp/portal-consultas";
+import { lerValorPortal, type ProdutoPortal } from "@/services/erp/portal-consultas";
+import { NOMES_RETENCOES, REGIMES, type CalculoFiscal, type CustoFornecedor, type LinhaCalculo } from "@/services/erp/portal-global";
+import { ResumoFiscal } from "@/components/erp/portal-fiscal-resumo";
+import type { FiscalNfse } from "@/services/erp/nfse-fiscal";
 
 type Carteira = {
   saldo_pre_pago_centavos?: number;
@@ -29,7 +32,14 @@ type Cobranca = {
   nfse_status: "pendente" | "emitindo" | "emitida" | "erro" | "cancelada";
   nfse_numero: string | null;
   periodo: string | null;
-  dados: { mensalidade_centavos?: number };
+  contrato?: number;
+  valor_liquido_centavos?: number | null;
+  split_cbs_centavos?: number;
+  split_ibs_centavos?: number;
+  liberada?: boolean;
+  dados: { mensalidade_centavos?: number; fiscal?: CalculoFiscal; linhas?: LinhaCalculo[] };
+  comprovantes?: { id: string; tipo: string; tributo: string; valor_centavos: number; comprovante: string }[];
+  nota_fiscal?: { numero: string; dados: FiscalNfse } | null;
   boleto: { status: string; pix_emv: string | null; linha_digitavel: string | null } | null;
 };
 type Conciliacao = {
@@ -48,11 +58,25 @@ export type DadosCobranca = {
     estornado_centavos: number;
     custos: { fornecedor: string; quantidade: number; custo_centavos: number }[];
     carteira: Carteira;
+    contrato?: number;
+    fechado?: boolean;
+    revisao?: number;
+    calculo?: {
+      vendas_centavos: number;
+      participacao_acesys_centavos: number;
+      linhas: LinhaCalculo[];
+      linhas_originais: LinhaCalculo[];
+      custos: CustoFornecedor[];
+      fiscal: CalculoFiscal & { indisponivel?: string };
+      saldo_anterior_centavos?: number;
+      saldo_seguinte_centavos?: number;
+    };
   };
   pendentes: { id: number; erro: string | null; tentativas: number }[];
   precos: { produto: ProdutoPortal; preco_centavos: number }[];
   auditoria: { id: number; acao: string; autor: string; criado_em: string }[];
-  faturas: { id: string; fornecedor: string; numero: string; valor_centavos: number; cliente_centavos: number }[];
+  faturas: { id: string; fornecedor: string; numero: string; valor_centavos: number; cliente_centavos: number;
+    fiscal?: { credito_centavos?: number; retencao_irrf_centavos?: number; retencao_csll_centavos?: number; valor_liquido_centavos?: number } }[];
   centros: { id: string; nome: string; ativo: boolean }[];
   emissaoHabilitada: boolean;
   conciliacao?: Conciliacao;
@@ -60,7 +84,6 @@ export type DadosCobranca = {
 };
 
 const select = "flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm";
-const produtos = Object.keys(PRODUTOS_PORTAL) as ProdutoPortal[];
 const status: Record<Cobranca["status"], string> = {
   aguardando_aprovacao: "Aguardando emissão",
   emitida: "Aguardando pagamento",
@@ -84,6 +107,10 @@ const acoes: Record<string, string> = {
   regularizar: "Dívida regularizada",
   "precos.padrao": "Tabela padrão alterada",
   "banco.cancelado": "Cobrança bancária cancelada",
+  "global.configuracao": "Parâmetros globais alterados",
+  "global.mes_liberado": "Mês liberado para novo fechamento",
+  "split.registrado": "Split payment registrado",
+  "fornecedor.fatura": "Fatura de fornecedor registrada",
 };
 
 function mesBrasil(): string {
@@ -111,7 +138,8 @@ export async function requisitarCobrancas(clienteId: string, dados?: Record<stri
   const sessao = await supabase?.auth.getSession();
   const token = sessao?.data.session?.access_token;
   if (!token) throw new Error("Entre de novo.");
-  const resposta = await fetch(`/api/clientes/${clienteId}/portal-cobrancas?mes=${encodeURIComponent(mes)}`, {
+  const endereco = clienteId === "global" ? "/api/portal-consultas/global/cobrancas" : `/api/clientes/${clienteId}/portal-cobrancas`;
+  const resposta = await fetch(`${endereco}?mes=${encodeURIComponent(mes)}`, {
     method: dados === undefined ? "GET" : "POST",
     headers: { Authorization: `Bearer ${token}`, ...(dados === undefined ? {} : { "content-type": "application/json" }) },
     body: dados === undefined ? undefined : JSON.stringify({ ...dados, mes }),
@@ -154,9 +182,19 @@ const operacoes: Record<string, Omit<Operacao, "acao">> = {
   nfse_consumo: { titulo: "Emitir NFS-e do consumo pré-pago", explicacao: "A nota corresponde ao consumo do mês selecionado e não gera nova cobrança ao cliente." },
   estornar_consulta: { titulo: "Estornar consulta", explicacao: "O valor da consulta será devolvido ao cliente no portal." },
   regularizar: { titulo: "Registrar pagamento de dívida", explicacao: "Registre um pagamento já recebido para quitar a dívida gerada por estorno." },
+  split: { titulo: "Registrar split payment", explicacao: "Informe a CBS e o IBS separados na liquidação, conforme o comprovante." },
+  comprovante_retencao: { titulo: "Registrar comprovante de retenção", explicacao: "Informe a referência do comprovante enviado pela Acesys." },
 };
 
-export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { clienteId: string; onConfiguracaoAlterada: () => Promise<void> }) {
+function liquido(c: Cobranca): number {
+  return Number(c.contrato) === 2 && c.valor_liquido_centavos != null ? Number(c.valor_liquido_centavos) : Number(c.valor_centavos);
+}
+function esperado(c: Cobranca): number {
+  return liquido(c) - (Number(c.contrato) === 2 ? Number(c.split_cbs_centavos ?? 0) + Number(c.split_ibs_centavos ?? 0) : 0);
+}
+
+export function PortalCobrancas({ clienteId }: { clienteId: string; onConfiguracaoAlterada?: () => Promise<void> }) {
+  const global = clienteId === "global";
   const qc = useQueryClient();
   const [mes, setMes] = useState(mesBrasil);
   const [ocupado, setOcupado] = useState(false);
@@ -166,6 +204,10 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
   const [comprovante, setComprovante] = useState("");
   const [valor, setValor] = useState("");
   const [codigo, setCodigo] = useState("1");
+  const [cbs, setCbs] = useState("");
+  const [ibs, setIbs] = useState("");
+  const [tributo, setTributo] = useState("");
+  const [tipoSplit, setTipoSplit] = useState("split_payment");
   const [conciliacao, setConciliacao] = useState<Conciliacao | null>(null);
   const [filtro, setFiltro] = useState("todas");
   const chave = ["erp", "portal-cobrancas", clienteId, mes];
@@ -184,12 +226,6 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
       const novos = await requisitarCobrancas(clienteId, pedido, mes);
       qc.setQueryData(chave, novos);
       if (novos.conciliacao) setConciliacao(novos.conciliacao);
-      if (pedido.acao === "precos") {
-        qc.setQueryData(["erp", "portal-precos", clienteId], novos.precos);
-        const r = novos.atualizacaoPrecos;
-        if (r?.agendados.length) toast.warning(`Clientes com configuração agendada precisam ser salvos novamente: ${r.agendados.join(", ")}.`);
-        if (r?.clientes_alterados) await onConfiguracaoAlterada();
-      }
       if (novos.pendentes.length) toast.warning("Operação registrada no ERP. Há atualizações pendentes de envio ao portal.");
       else toast.success(sucesso);
       return true;
@@ -207,7 +243,15 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
     setMotivo("");
     setComprovante("");
     setCodigo("1");
-    setValor(cobranca ? valorTexto(cobranca.valor_centavos) : "");
+    setValor(cobranca ? valorTexto(esperado(cobranca)) : "");
+    setCbs("");
+    setIbs("");
+    setTipoSplit("split_payment");
+    const ret = cobranca?.dados?.fiscal?.retencoes;
+    setTributo(ret ? Object.keys(ret).find((k) => ret[k as keyof typeof ret] > 0) ?? "" : "");
+    if (acao === "estornar" && cobranca && Number(cobranca.contrato) === 2) {
+      setOperacao({ acao, ...operacoes[acao], explicacao: "Faça a devolução no banco antes de registrar. O ERP registrará a saída de dinheiro e avisará o portal.", cobranca });
+    }
     setErro("");
   }
 
@@ -219,6 +263,12 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
       if (operacao.consulta) pedido.consulta_id = operacao.consulta;
       if (operacao.acao === "baixa_manual" || operacao.acao === "regularizar") pedido.valor_centavos = lerValorPortal(valor, "Valor recebido");
       if (operacao.acao === "nfse_cancelar") pedido.codigo_motivo = codigo;
+      if (operacao.acao === "split" || (operacao.acao === "baixa_manual" && Number(operacao.cobranca?.contrato) === 2)) {
+        pedido.split_cbs_centavos = cbs.trim() ? lerValorPortal(cbs, "CBS separada") : 0;
+        pedido.split_ibs_centavos = ibs.trim() ? lerValorPortal(ibs, "IBS separado") : 0;
+        pedido.split_tipo = tipoSplit;
+      }
+      if (operacao.acao === "comprovante_retencao") pedido.tributo = tributo;
       if (await executar(pedido)) {
         setOperacao(null);
         if (operacao.acao === "estornar_consulta" || operacao.acao === "regularizar") setConciliacao(null);
@@ -237,7 +287,8 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
   );
 
   const carteira = conciliacao?.carteira ?? d.resumo?.carteira;
-  const custos = d.resumo?.custos ?? [];
+  const calculo = d.resumo?.calculo;
+  const custos = calculo?.custos ?? d.resumo?.custos ?? [];
   const custoPorFornecedor = new Map<string, number>();
   for (const c of custos) custoPorFornecedor.set(c.fornecedor, (custoPorFornecedor.get(c.fornecedor) ?? 0) + Number(c.custo_centavos));
   for (const fornecedor of new Set(d.faturas.map((f) => f.fornecedor))) {
@@ -246,9 +297,11 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
   const custoTotal = [...custoPorFornecedor.values()].reduce((s, v) => s + v, 0);
   const mensalidades = d.cobrancas.filter((c) => c.tipo === "fechamento" && c.periodo?.slice(0, 7) === mes && c.status !== "cancelada")
     .reduce((s, c) => s + Number(c.dados?.mensalidade_centavos ?? 0), 0);
-  const receita = Number(d.resumo?.consumido_centavos ?? 0) - Number(d.resumo?.estornado_centavos ?? 0) + mensalidades;
+  const receita = calculo ? Number(calculo.fiscal.valor_bruto_centavos)
+    : Number(d.resumo?.consumido_centavos ?? 0) - Number(d.resumo?.estornado_centavos ?? 0) + mensalidades;
+  const quantidade = calculo ? calculo.linhas_originais.filter((l) => l.produto !== "mensalidade").reduce((s, l) => s + l.quantidade, 0)
+    : d.resumo?.quantidade ?? 0;
   const lista = d.cobrancas.filter((c) => filtro === "todas" || c.status === filtro);
-  const fiscal = d.cobrancas.find((c) => c.tipo === "consumo_fiscal" && c.periodo === mes);
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -262,7 +315,7 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
             </Campo>
           </div>
           <Button type="button" variant="outline" disabled={ocupado} onClick={() => void consulta.refetch()}>Atualizar</Button>
-          <Button type="button" disabled={ocupado} onClick={() => void executar({ acao: "conciliar" }, "Conciliação concluída.")}>Conciliar com o portal</Button>
+          {global && <Button type="button" disabled={ocupado} onClick={() => void executar({ acao: "conciliar" }, "Conciliação concluída.")}>Conciliar com o portal</Button>}
         </div>
         {!d.emissaoHabilitada && (
           <p className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
@@ -282,7 +335,7 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
             <Indicador nome="Crédito pós-pago utilizado" valor={dinheiro(carteira.pospago_usado_centavos)} />
             <Indicador nome="Dívida de estorno" valor={dinheiro(carteira.divida_estorno_centavos)} />
           </dl>
-        ) : <p className="text-sm text-muted-foreground">Concilie com o portal para consultar o saldo e o consumo deste cliente.</p>}
+        ) : global ? <p className="text-sm text-muted-foreground">A Acesys cobra os clientes finais e envia ao ERP somente os totais mensais para faturamento.</p> : null}
         {carteira?.bloqueado && <p className="text-sm font-medium text-destructive">O cliente está bloqueado para novas consultas pagas.</p>}
         {Number(carteira?.divida_estorno_centavos ?? 0) > 0 && (
           <div><Button type="button" size="sm" variant="outline" disabled={ocupado} onClick={() => abrir("regularizar")}>Registrar pagamento de dívida</Button></div>
@@ -300,7 +353,25 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
             {(operacao.acao === "baixa_manual" || operacao.acao === "regularizar") && (
               <Campo texto="Valor recebido (R$)"><Input inputMode="decimal" value={valor} onChange={(e) => setValor(e.target.value)} required /></Campo>
             )}
-            {["baixa_manual", "estornar", "regularizar"].includes(operacao.acao) && (
+            {operacao.cobranca && Number(operacao.cobranca.contrato) === 2 && (operacao.acao === "split" || (operacao.acao === "baixa_manual"
+              && operacao.cobranca.dados.fiscal?.periodo?.cbs_efetivo
+              && !["simples_iii", "simples_v"].includes(operacao.cobranca.dados.fiscal.periodo.regime_ahr ?? ""))) && (
+              <>
+                <EscolhaSplit valor={tipoSplit} mudar={setTipoSplit} />
+                <Campo texto="CBS separada (R$)"><Input inputMode="decimal" value={cbs} onChange={(e) => setCbs(e.target.value)} placeholder="0,00" /></Campo>
+                <Campo texto="IBS separado (R$)"><Input inputMode="decimal" value={ibs} onChange={(e) => setIbs(e.target.value)} placeholder="0,00" /></Campo>
+              </>
+            )}
+            {operacao.acao === "comprovante_retencao" && operacao.cobranca && (
+              <Campo texto="Tributo retido">
+                <select className={select} value={tributo} onChange={(e) => setTributo(e.target.value)} required>
+                  {(Object.keys(NOMES_RETENCOES) as (keyof typeof NOMES_RETENCOES)[])
+                    .filter((k) => Number(operacao.cobranca?.dados.fiscal?.retencoes?.[k] ?? 0) > 0)
+                    .map((k) => <option key={k} value={k}>{NOMES_RETENCOES[k]} — {dinheiro(operacao.cobranca?.dados.fiscal?.retencoes[k])}</option>)}
+                </select>
+              </Campo>
+            )}
+            {["baixa_manual", "estornar", "regularizar", "split", "comprovante_retencao"].includes(operacao.acao) && (
               <Campo texto="Referência do comprovante"><Input maxLength={200} value={comprovante} onChange={(e) => setComprovante(e.target.value)} required /></Campo>
             )}
             {operacao.acao === "nfse_cancelar" && (
@@ -349,10 +420,32 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
                     </p>
                   </div>
                   <div className="shrink-0 text-right">
-                    <p className="font-semibold">{dinheiro(c.valor_centavos)}</p>
+                    <p className="font-semibold">{dinheiro(liquido(c))}</p>
                     <p className="text-xs text-muted-foreground">{somenteFiscal ? (c.status === "paga" ? "Compensado pelo saldo pré-pago" : "Fiscal") : status[c.status]}</p>
                   </div>
                 </div>
+                {Number(c.contrato) === 2 && c.dados.fiscal && (
+                  <>
+                    <dl className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
+                      <div><dt className="text-muted-foreground">Valor bruto</dt><dd>{dinheiro(c.valor_centavos)}</dd></div>
+                      <div><dt className="text-muted-foreground">Retenções</dt><dd>{dinheiro(Number(c.valor_centavos) - liquido(c))}</dd></div>
+                      <div><dt className="text-muted-foreground">Líquido a cobrar</dt><dd className="font-medium">{dinheiro(liquido(c))}</dd></div>
+                      <div><dt className="text-muted-foreground">Participação da Acesys</dt><dd>{dinheiro(c.dados.fiscal.participacao_acesys_centavos)}</dd></div>
+                    </dl>
+                    <details className="text-sm">
+                      <summary className="cursor-pointer">Detalhes fiscais e comprovantes</summary>
+                      <div className="mt-3 grid gap-3">
+                        <ResumoFiscal c={c.dados.fiscal} />
+                        {c.nota_fiscal && <p>NFS-e nº {c.nota_fiscal.numero}: {REGIMES[c.nota_fiscal.dados.regime]} · leiaute {c.nota_fiscal.dados.leiaute}</p>}
+                        {(c.comprovantes ?? []).map((x) => (
+                          <p key={x.id} className="break-words">
+                            {x.tipo === "retencao" ? "Retenção" : x.tipo === "split_payment" ? "Split payment" : "Recolhimento direto"} de {x.tributo.toUpperCase()}: {dinheiro(x.valor_centavos)} · {x.comprovante}
+                          </p>
+                        ))}
+                      </div>
+                    </details>
+                  </>
+                )}
                 {c.boleto && aberta && bancoAberto && (
                   <details className="text-sm">
                     <summary className="cursor-pointer">Dados para pagamento</summary>
@@ -393,6 +486,13 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
                   {c.nfse_status === "emitindo" && (
                     <Button type="button" size="sm" variant="outline" disabled={ocupado} onClick={() => abrir("nfse_liberar", c)}>Conferir NFS-e</Button>
                   )}
+                  {Number(c.contrato) === 2 && c.status !== "cancelada" && Number(c.dados.fiscal?.retencoes_centavos ?? 0) > 0 && (
+                    <Button type="button" size="sm" variant="outline" disabled={ocupado} onClick={() => abrir("comprovante_retencao", c)}>Comprovante de retenção</Button>
+                  )}
+                  {Number(c.contrato) === 2 && aberta && c.dados.fiscal?.periodo?.cbs_efetivo
+                    && !["simples_iii", "simples_v"].includes(c.dados.fiscal.periodo.regime_ahr ?? "") && (
+                    <Button type="button" size="sm" variant="outline" disabled={ocupado} onClick={() => abrir("split", c)}>Registrar split payment</Button>
+                  )}
                 </div>
               </li>
             );
@@ -408,32 +508,50 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
                 {conciliacao.divergencias.map((x, i) => <li key={i} className="break-words">{x.mensagem} <span className="text-xs">({x.referencia})</span></li>)}
                 {conciliacao.errosBanco.map((x, i) => <li key={`b${i}`} className="break-words">{x}</li>)}
               </ul>}
-          <h3 className="font-medium">Consultas do mês</h3>
-          {conciliacao.consultas.length === 0 && <p className="text-sm text-muted-foreground">Nenhuma consulta neste mês.</p>}
-          <ul className="grid gap-2">
-            {conciliacao.consultas.map((c) => (
-              <li key={c.consulta_id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-2 text-sm">
-                <span>{data(c.criado_em)} · {c.modalidade === "pre_pago" ? "Pré-pago" : "Pós-pago"} · {dinheiro(c.valor_centavos)}</span>
-                {c.estornada ? <span className="text-muted-foreground">Estornada</span> : c.valor_centavos > 0 && (
-                  <Button type="button" size="sm" variant="outline" disabled={ocupado} onClick={() => abrir("estornar_consulta", undefined, c.consulta_id)}>Estornar consulta</Button>
-                )}
-              </li>
-            ))}
-          </ul>
         </Secao>
       )}
 
       <Secao titulo="Consumo, custos e margem">
         {!d.resumo && <p className="text-sm text-muted-foreground">Ainda não há resumo de consumo para este mês.</p>}
         <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <Indicador nome="Consultas" valor={String(d.resumo?.quantidade ?? 0)} />
-          <Indicador nome="Receita do mês" valor={dinheiro(receita)} />
+          <Indicador nome="Consultas" valor={String(quantidade)} />
+          <Indicador nome={calculo ? "Receita bruta da AHR" : "Receita do mês"} valor={dinheiro(receita)} />
           <Indicador nome="Custos dos fornecedores" valor={dinheiro(custoTotal)} />
           <Indicador nome="Margem" valor={dinheiro(receita - custoTotal)} />
         </dl>
+        {calculo && (
+          <>
+            <p className="text-sm">{d.resumo?.fechado ? "Mês fechado" : "Resumo parcial"} · revisão {d.resumo?.revisao}</p>
+            {calculo.linhas_originais.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead><tr className="border-b">
+                    <th className="p-2">Serviço</th><th className="p-2 text-right">Consultas</th><th className="p-2 text-right">Franquia</th>
+                    <th className="p-2 text-right">Estornos</th><th className="p-2 text-right">Acesys</th><th className="p-2 text-right">AHR</th>
+                  </tr></thead>
+                  <tbody>
+                    {calculo.linhas_originais.map((l, i) => (
+                      <tr key={i} className="border-b">
+                        <td className="p-2">{l.nome}</td><td className="p-2 text-right">{l.quantidade}</td>
+                        <td className="p-2 text-right">{l.franquia}</td><td className="p-2 text-right">{l.quantidade_estornada}</td>
+                        <td className="whitespace-nowrap p-2 text-right">{dinheiro(l.participacao_acesys_centavos)}</td>
+                        <td className="whitespace-nowrap p-2 text-right">{dinheiro(l.valor_ahr_centavos)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {Number(calculo.saldo_anterior_centavos ?? 0) > 0 && <p className="text-sm">Saldo credor anterior: {dinheiro(calculo.saldo_anterior_centavos)}</p>}
+            {Number(calculo.saldo_seguinte_centavos ?? 0) > 0 && <p className="text-sm">Saldo credor para o próximo mês: {dinheiro(calculo.saldo_seguinte_centavos)}</p>}
+            {calculo.fiscal.indisponivel
+              ? <p className="text-sm text-amber-800">{calculo.fiscal.indisponivel}</p>
+              : <details><summary className="cursor-pointer text-sm font-medium">Impostos e resultado estimado do mês</summary><div className="mt-3"><ResumoFiscal c={calculo.fiscal} /></div></details>}
+          </>
+        )}
         <p className="text-sm text-muted-foreground">
           A receita soma o consumo e a mensalidade do período, descontados os estornos de consultas. Os custos usam as faturas registradas ou, enquanto não houver fatura, a estimativa do portal.
-          Estornos de consultas no mês: {dinheiro(d.resumo?.estornado_centavos)}.
+          {!calculo && <> Estornos de consultas no mês: {dinheiro(d.resumo?.estornado_centavos)}.</>}
         </p>
         {custos.length > 0 && (
           <ul className="grid gap-1 text-sm">
@@ -442,22 +560,17 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
         )}
         {d.faturas.length > 0 && (
           <ul className="grid gap-1 text-sm">
-            {d.faturas.map((f) => <li key={f.id} className="break-words">Fatura {f.numero} · {f.fornecedor}: {dinheiro(f.valor_centavos)} no total, {dinheiro(f.cliente_centavos)} deste cliente</li>)}
+            {d.faturas.map((f) => <li key={f.id} className="break-words">
+                Fatura {f.numero} · {f.fornecedor}: {dinheiro(f.valor_centavos)} no total, {dinheiro(f.cliente_centavos)} {global ? "atribuído à Acesys" : "deste cliente"}
+                {f.fiscal && f.fiscal.valor_liquido_centavos != null && (
+                  <span className="block text-muted-foreground">
+                    Crédito tributário {dinheiro(f.fiscal.credito_centavos)} · retenções estimadas {dinheiro(Number(f.fiscal.retencao_irrf_centavos ?? 0) + Number(f.fiscal.retencao_csll_centavos ?? 0))} · líquido estimado ao fornecedor {dinheiro(f.fiscal.valor_liquido_centavos)}
+                  </span>
+                )}
+              </li>)}
           </ul>
         )}
-        {Number(d.resumo?.consumido_pre_pago_centavos ?? 0) > 0 && !fiscal && (
-          <div>
-            <Button type="button" variant="outline" className="h-auto min-h-9 whitespace-normal py-2" disabled={ocupado || !d.emissaoHabilitada || mes >= mesBrasil()} onClick={() => abrir("nfse_consumo")}>
-              Emitir NFS-e do consumo pré-pago ({dinheiro(d.resumo?.consumido_pre_pago_centavos)})
-            </Button>
-            {mes >= mesBrasil() && <p className="mt-1 text-xs text-muted-foreground">Disponível após o encerramento do mês.</p>}
-          </div>
-        )}
         <Fornecedor key={mes} dados={d} ocupado={ocupado} executar={executar} />
-      </Secao>
-
-      <Secao titulo="Tabela padrão de preços" recolhivel>
-        <Precos key={JSON.stringify(d.precos)} dados={d} ocupado={ocupado} executar={executar} />
       </Secao>
 
       <Secao titulo="Histórico financeiro" recolhivel>
@@ -481,43 +594,20 @@ function Indicador({ nome, valor }: { nome: string; valor: string }) {
 
 type Executar = (pedido: Record<string, unknown>, sucesso?: string) => Promise<boolean>;
 
-function Precos({ dados, ocupado, executar }: { dados: DadosCobranca; ocupado: boolean; executar: Executar }) {
-  const [precos, setPrecos] = useState<Record<string, string>>(() => Object.fromEntries(produtos.map((p) => {
-    const item = dados.precos.find((x) => x.produto === p);
-    return [p, item ? valorTexto(item.preco_centavos) : ""];
-  })));
-  const [erro, setErro] = useState("");
-  async function salvar() {
-    setErro("");
-    try {
-      const valores: Record<string, number> = {};
-      for (const p of produtos) {
-        if (precos[p].trim()) valores[p] = lerValorPortal(precos[p], `Preço de ${PRODUTOS_PORTAL[p]}`);
-        else if (dados.precos.some((x) => x.produto === p)) throw new Error(`Informe o preço de ${PRODUTOS_PORTAL[p]}.`);
-      }
-      await executar({ acao: "precos", precos: valores }, "Tabela padrão salva.");
-    } catch (e) {
-      setErro(e instanceof Error ? e.message : "Confira os preços.");
-    }
-  }
+function EscolhaSplit({ valor, mudar }: { valor: string; mudar: (v: string) => void }) {
   return (
-    <form className="grid gap-3" onSubmit={(e) => { e.preventDefault(); void salvar(); }}>
-      <p className="text-sm text-muted-foreground">Esta tabela vale para todos os clientes que utilizam preços padrão. Ao salvar, os novos preços são enviados ao portal desses clientes. Preços específicos de cada cliente são mantidos.</p>
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {produtos.map((p) => (
-          <Campo key={p} texto={`${PRODUTOS_PORTAL[p]} (R$)`}>
-            <Input aria-label={`Preço padrão de ${PRODUTOS_PORTAL[p]}`} inputMode="decimal" value={precos[p]} onChange={(e) => setPrecos((v) => ({ ...v, [p]: e.target.value }))} />
-          </Campo>
-        ))}
-      </div>
-      {erro && <p role="alert" className="text-sm text-destructive">{erro}</p>}
-      <div><Button type="submit" disabled={ocupado}>Salvar tabela padrão</Button></div>
-    </form>
+    <Campo texto="Forma de recolhimento de CBS e IBS">
+      <select className={select} value={valor} onChange={(e) => mudar(e.target.value)}>
+        <option value="split_payment">Split payment</option>
+        <option value="recolhimento_direto">Recolhimento direto pelo adquirente</option>
+      </select>
+    </Campo>
   );
 }
 
 function Fornecedor({ dados, ocupado, executar }: { dados: DadosCobranca; ocupado: boolean; executar: Executar }) {
-  const fornecedores = [...new Set((dados.resumo?.custos ?? []).map((c) => c.fornecedor))];
+  const fornecedores = [...new Set((dados.resumo?.calculo?.custos ?? dados.resumo?.custos ?? []).map((c) => c.fornecedor))];
+  const [credito, setCredito] = useState("");
   const [fornecedor, setFornecedor] = useState("");
   const [numero, setNumero] = useState("");
   const [valor, setValor] = useState("");
@@ -534,8 +624,9 @@ function Fornecedor({ dados, ocupado, executar }: { dados: DadosCobranca; ocupad
         acao: "fornecedor", fornecedor: escolhido, numero,
         valor_centavos: lerValorPortal(valor, "Valor da fatura"),
         centro_custo: centroEscolhido, vencimento,
+        ...(credito.trim() ? { credito_centavos: lerValorPortal(credito, "Crédito tributário") } : {}),
       }, "Fatura do fornecedor registrada e distribuída.");
-      if (ok) { setNumero(""); setValor(""); }
+      if (ok) { setNumero(""); setValor(""); setCredito(""); }
     } catch (e) {
       setErro(e instanceof Error ? e.message : "Confira os dados.");
     }
@@ -544,7 +635,7 @@ function Fornecedor({ dados, ocupado, executar }: { dados: DadosCobranca; ocupad
     <details>
       <summary className="cursor-pointer text-sm font-medium">Registrar fatura de fornecedor</summary>
       <form className="mt-3 grid gap-3" onSubmit={(e) => { e.preventDefault(); void salvar(); }}>
-        <p className="text-sm text-muted-foreground">Cria uma despesa e uma conta a pagar. O valor é distribuído entre os clientes proporcionalmente ao custo das consultas do mês.</p>
+        <p className="text-sm text-muted-foreground">Cria uma despesa e uma conta a pagar pelo valor da fatura, com a estimativa de créditos e retenções.</p>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <Campo texto="Fornecedor">
             <select className={select} value={escolhido} onChange={(e) => setFornecedor(e.target.value)} required>
@@ -554,6 +645,7 @@ function Fornecedor({ dados, ocupado, executar }: { dados: DadosCobranca; ocupad
           </Campo>
           <Campo texto="Número da fatura"><Input maxLength={100} value={numero} onChange={(e) => setNumero(e.target.value)} required /></Campo>
           <Campo texto="Valor total da fatura (R$)"><Input inputMode="decimal" value={valor} onChange={(e) => setValor(e.target.value)} required /></Campo>
+          <Campo texto="Crédito tributário da nota (R$, opcional)"><Input inputMode="decimal" value={credito} onChange={(e) => setCredito(e.target.value)} placeholder="Calcular automaticamente" /></Campo>
           <Campo texto="Centro de custo da despesa">
             <select className={select} value={centroEscolhido} onChange={(e) => setCentro(e.target.value)} required>
               <option value="">Selecione</option>

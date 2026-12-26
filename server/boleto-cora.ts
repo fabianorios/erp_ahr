@@ -4,6 +4,8 @@ import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { resolve, sep } from "node:path";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { migracaoAusente } from "./portal-global.ts";
+import type { FiscalNfse } from "../src/services/erp/nfse-fiscal.ts";
 import { DomainError, centsToReais, formatBrl, reaisToCents, type TituloStatus } from "../src/services/erp/domain.ts";
 import { ordenarContatos, validarEmailAssinatura } from "../src/services/erp/assinatura.ts";
 import {
@@ -202,7 +204,7 @@ export async function enviarKitDoTitulo(db: Banco, tituloId: string, contatoIds:
     pdfNfse: nfse?.pdf ?? null,
     pdfBoleto: boleto,
     descricao: String(data.descricao ?? ""),
-    valor: formatBrl(reaisToCents(data.valor as string | number)),
+    valor: formatBrl(await valorDoKit(db, tituloId, reaisToCents(data.valor as string | number))),
     vencimento: dataBr(String(data.vencimento ?? "")),
     contatos,
     enviar: (mensagem) =>
@@ -287,10 +289,29 @@ async function tituloParaCora(db: Banco, tituloId: string): Promise<TituloParaCo
   if (status !== "previsto" && status !== "faturado" && status !== "recebido" && status !== "cancelado") {
     throw new DomainError("Este título não pode emitir boleto.");
   }
+  let valorCents = reaisToCents(data.valor as string | number);
+  const portal = await db.from("erp_portal_cobrancas").select("*").eq("titulo_id", tituloId).maybeSingle();
+  if (portal.error && !migracaoAusente(portal.error)) throw new DomainError("Não foi possível ler a cobrança do portal.");
+  if (portal.data && Number(portal.data.contrato) === 2) {
+    if (["cancelada", "estornada"].includes(String(portal.data.status))) throw new DomainError("Esta cobrança do portal foi cancelada ou estornada.");
+    valorCents = Number(portal.data.valor_liquido_centavos);
+    if (!Number.isSafeInteger(valorCents) || valorCents <= 0) throw new DomainError("O valor líquido da cobrança é inválido.");
+  } else if (!portal.data) {
+    const nota = await db.from("erp_nfse").select("status,id_externo").eq("conta_receber_id", tituloId).maybeSingle();
+    if (!nota.error && nota.data?.status === "informada" && nota.data.id_externo) {
+      const fiscal = await db.from("erp_portal_global_notas").select("dados").eq("conta_receber_id", tituloId).eq("chave", nota.data.id_externo).maybeSingle();
+      if (fiscal.error && !migracaoAusente(fiscal.error)) throw new DomainError("Não foi possível ler as retenções da NFS-e.");
+      const calculo = (fiscal.data?.dados as FiscalNfse | undefined)?.calculo;
+      if (calculo && calculo.retencoes_centavos > 0 && calculo.valor_bruto_centavos > 0) {
+        valorCents -= Math.round(valorCents * calculo.retencoes_centavos / calculo.valor_bruto_centavos);
+        if (valorCents <= 0) throw new DomainError("O valor líquido da cobrança é inválido.");
+      }
+    }
+  }
   return {
     id: String(data.id),
     status,
-    valorCents: reaisToCents(data.valor as string | number),
+    valorCents,
     vencimento: String(data.vencimento ?? "").slice(0, 10),
     descricao: String(data.descricao ?? ""),
     numeroNf: typeof data.numero_nf === "string" ? data.numero_nf : null,
@@ -308,6 +329,24 @@ async function tituloParaCora(db: Banco, tituloId: string): Promise<TituloParaCo
     },
     boleto: boleto ? { id: String(boleto.id ?? ""), coraId: typeof boleto.cora_invoice_id === "string" ? boleto.cora_invoice_id : null } : null,
   };
+}
+
+async function valorDoKit(db: Banco, tituloId: string, original: number): Promise<number> {
+  const portal = await db.from("erp_portal_cobrancas").select("*").eq("titulo_id", tituloId).maybeSingle();
+  if (portal.error && !migracaoAusente(portal.error)) throw new DomainError("Não foi possível ler a cobrança do portal.");
+  if (portal.data && Number(portal.data.contrato) === 2) return Number(portal.data.valor_liquido_centavos);
+  if (!portal.data) {
+    const nota = await db.from("erp_nfse").select("status,id_externo").eq("conta_receber_id", tituloId).maybeSingle();
+    if (!nota.error && nota.data?.status === "informada" && nota.data.id_externo) {
+      const fiscal = await db.from("erp_portal_global_notas").select("dados").eq("conta_receber_id", tituloId).eq("chave", nota.data.id_externo).maybeSingle();
+      if (fiscal.error && !migracaoAusente(fiscal.error)) throw new DomainError("Não foi possível ler as retenções da NFS-e.");
+      const calculo = (fiscal.data?.dados as FiscalNfse | undefined)?.calculo;
+      if (calculo && calculo.retencoes_centavos > 0 && calculo.valor_bruto_centavos > 0) {
+        return original - Math.round(original * calculo.retencoes_centavos / calculo.valor_bruto_centavos);
+      }
+    }
+  }
+  return original;
 }
 
 async function faturarPrevisto(db: Banco, tituloId: string): Promise<void> {

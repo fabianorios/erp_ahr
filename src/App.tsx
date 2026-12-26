@@ -6,6 +6,7 @@ import { supabase, supabaseConfigurado } from "@/integrations/supabase/client";
 import { AuthProvider } from "@/lib/auth-context";
 import { FinanceiroInicio } from "@/routes/inicio";
 import { PessoasPage } from "@/routes/pessoas";
+import { PortalGlobalPage } from "@/routes/portal-global";
 import { CentrosPage } from "@/routes/centros";
 import { DespesasPage } from "@/routes/despesas";
 import { PessoalPage } from "@/routes/pessoal";
@@ -112,6 +113,7 @@ export function App() {
         {papel === "financeiro" ? (
           <Routes>
             <Route path="/pessoas" element={<PessoasPage />} />
+            <Route path="/parametros/portal-consultas" element={<PortalGlobalPage />} />
             <Route path="*" element={<Navigate to="/pessoas" replace />} />
           </Routes>
         ) : <Rotas />}
@@ -125,6 +127,7 @@ function Rotas() {
     <Routes>
       <Route path="/" element={<FinanceiroInicio />} />
       <Route path="/pessoas" element={<PessoasPage />} />
+      <Route path="/parametros/portal-consultas" element={<PortalGlobalPage />} />
       <Route path="/clientes" element={<Navigate to="/pessoas" replace />} />
       <Route path="/centros" element={<CentrosPage />} />
       <Route path="/despesas" element={<DespesasPage />} />

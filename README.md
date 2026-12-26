@@ -31,14 +31,6 @@ npm run dev
 
 ## Portal de consultas
 
-Em **Pessoas**, abra um cliente já cadastrado e use a aba **Portal de consultas** para definir consultas liberadas, preços, limites e faturamento pré-pago ou pós-pago. Essa configuração não depende de proposta comercial. Somente os papéis `admin` e `financeiro` podem consultar e alterar essa aba. O papel `financeiro` pode ser atribuído sozinho ou junto com outro papel em `public.user_roles`; sozinho, ele acessa apenas a lista de clientes e a configuração do portal.
+Em **Portal de consultas** (`/parametros/portal-consultas`), administradores e o perfil financeiro definem os serviços, fornecedores, custos, preços finais, participação da Acesys e impostos, iguais para todos os clientes finais. A AHR fatura mensalmente somente a Acesys. Em **Pessoas → Portal de consultas**, ficam disponíveis o histórico e as cobranças anteriores. O papel `financeiro` pode ser atribuído sozinho ou junto com outro papel em `public.user_roles`; sozinho, ele acessa apenas a lista de clientes e o portal de consultas.
 
-Antes de usar:
-
-1. Execute `sql/portal-consultas.sql` no banco do ERP.
-2. Defina no servidor `PORTAL_CONSULTAS_URL`, com o endereço base do portal, e `PORTAL_ERP_SECRET`, com o mesmo segredo de pelo menos 32 caracteres usado pelo portal.
-3. Vincule a empresa no portal ao `clients.id` mostrado na aba.
-
-Cada gravação registra uma versão e seu autor. O servidor envia a configuração assinada para `POST /api/v1/interno/erp/eventos`. Se o envio falhar, a versão fica pendente e o servidor tenta novamente a cada minuto; a aba também permite reenviar manualmente.
-
-A cobrança completa, incluindo recargas, fechamentos, pagamentos, estornos, NFS-e e margem, está descrita em [docs/portal-cobranca.md](docs/portal-cobranca.md).
+A preparação do banco, a migração e o contrato de integração estão em [docs/portal-cobranca.md](docs/portal-cobranca.md). Cada gravação registra uma versão e seu autor. O servidor envia a configuração assinada para `POST /api/v1/interno/erp/eventos`. Se o envio falhar, a versão fica pendente e o servidor tenta novamente a cada minuto; a tela também permite reenviar manualmente.
