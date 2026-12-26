@@ -246,7 +246,7 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
   const custoTotal = [...custoPorFornecedor.values()].reduce((s, v) => s + v, 0);
   const mensalidades = d.cobrancas.filter((c) => c.tipo === "fechamento" && c.periodo?.slice(0, 7) === mes && c.status !== "cancelada")
     .reduce((s, c) => s + Number(c.dados?.mensalidade_centavos ?? 0), 0);
-  const receita = Number(d.resumo?.consumido_centavos ?? 0) + mensalidades;
+  const receita = Number(d.resumo?.consumido_centavos ?? 0) - Number(d.resumo?.estornado_centavos ?? 0) + mensalidades;
   const lista = d.cobrancas.filter((c) => filtro === "todas" || c.status === filtro);
   const fiscal = d.cobrancas.find((c) => c.tipo === "consumo_fiscal" && c.periodo === mes);
 
@@ -342,13 +342,13 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
             return (
               <li key={c.id} className="grid min-w-0 gap-3 rounded-lg border p-3" data-cobranca={c.referencia}>
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <p className="break-words font-medium">{c.descricao}</p>
                     <p className="text-sm text-muted-foreground">
                       {somenteFiscal ? "Registro fiscal, sem nova cobrança" : `${c.meio === "pix" ? "Pix" : "Boleto"} · vencimento ${dia(c.vencimento)}`}
                     </p>
                   </div>
-                  <div className="text-right">
+                  <div className="shrink-0 text-right">
                     <p className="font-semibold">{dinheiro(c.valor_centavos)}</p>
                     <p className="text-xs text-muted-foreground">{somenteFiscal ? (c.status === "paga" ? "Compensado pelo saldo pré-pago" : "Fiscal") : status[c.status]}</p>
                   </div>
@@ -432,7 +432,7 @@ export function PortalCobrancas({ clienteId, onConfiguracaoAlterada }: { cliente
           <Indicador nome="Margem" valor={dinheiro(receita - custoTotal)} />
         </dl>
         <p className="text-sm text-muted-foreground">
-          A receita soma o consumo e a mensalidade do período. Os custos usam as faturas registradas ou, enquanto não houver fatura, a estimativa do portal.
+          A receita soma o consumo e a mensalidade do período, descontados os estornos de consultas. Os custos usam as faturas registradas ou, enquanto não houver fatura, a estimativa do portal.
           Estornos de consultas no mês: {dinheiro(d.resumo?.estornado_centavos)}.
         </p>
         {custos.length > 0 && (
