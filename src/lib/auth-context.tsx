@@ -1,6 +1,6 @@
 import { createContext, useContext, type ReactNode } from "react";
 
-export type SessaoErp = { canEdit: boolean; email: string; nome: string };
+export type SessaoErp = { canEdit: boolean; email: string; nome: string; portalConsultas?: boolean; somentePortal?: boolean };
 
 const AuthContext = createContext<SessaoErp>({ canEdit: false, email: "", nome: "" });
 

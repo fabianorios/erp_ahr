@@ -7,6 +7,8 @@ import { lerAvisoWebhook } from "../src/services/erp/cora.ts";
 import { executarGravacao } from "./gravacoes.ts";
 import { gerarPdfDaProposta } from "./proposta-pdf.ts";
 import { executarVisita, gerarPdfDaVisita } from "./visitas.ts";
+import { iniciarReenvioPortal, tratarPortalConsultas } from "./portal-consultas.ts";
+import { podeConfigurarPortal } from "../src/services/erp/portal-consultas.ts";
 
 const url = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
 const anon = process.env.VITE_SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -27,7 +29,7 @@ function json(res: import("node:http").ServerResponse, status: number, corpo: un
   res.end(JSON.stringify(corpo));
 }
 
-async function papelDe(token: string, criarPrimeiro = false): Promise<{ status: number; papel?: string; message?: string; email?: string; nome?: string }> {
+async function papelDe(token: string, criarPrimeiro = false, permitirFinanceiro = false): Promise<{ status: number; papel?: string; message?: string; email?: string; nome?: string; portalConsultas?: boolean }> {
   if (!token) return { status: 401, message: "Entre de novo." };
   const { data: usuario, error } = await publico.auth.getUser(token);
   if (error || !usuario.user) return { status: 401, message: "Sessão inválida." };
@@ -38,8 +40,10 @@ async function papelDe(token: string, criarPrimeiro = false): Promise<{ status: 
   const email = usuario.user.email ?? "";
   const { data: meus, error: erroMeus } = await admin.from("user_roles").select("role").eq("user_id", userId);
   if (erroMeus) return { status: 500, message: "Não foi possível ler os papéis." };
-  const papel = (meus ?? []).map((row) => String(row.role)).find((role) => (papeis as readonly string[]).includes(role));
-  if (papel) return { status: 200, papel, email, nome };
+  const roles = (meus ?? []).map((row) => String(row.role));
+  const papel = roles.find((role) => (papeis as readonly string[]).includes(role));
+  if (papel) return { status: 200, papel, email, nome, portalConsultas: podeConfigurarPortal(roles) };
+  if (permitirFinanceiro && roles.includes("financeiro")) return { status: 200, papel: "financeiro", email, nome, portalConsultas: true };
   if (!criarPrimeiro) return { status: 403, message: "Peça a um admin para incluir seu usuário em user_roles." };
   const { count, error: erroConta } = await admin.from("user_roles").select("user_id", { count: "exact", head: true });
   if (erroConta) return { status: 500, message: "Não foi possível ler os papéis." };
@@ -91,7 +95,7 @@ function lerCorpo(req: import("node:http").IncomingMessage): Promise<unknown> {
 }
 
 async function gravar(token: string, acao: string, corpo: unknown): Promise<{ status: number; corpo: unknown }> {
-  const acesso = await papelDe(token);
+  const acesso = await papelDe(token, false, acao === "cliente.listar");
   if (!acesso.papel) return { status: acesso.status, corpo: { message: acesso.message ?? "Sem papel de equipe." } };
   try {
     if (acao.startsWith("assinatura.")) {
@@ -178,9 +182,16 @@ const server = createServer((req, res) => {
       json(res, gravado.status, gravado.corpo);
       return;
     }
+    const portal = /^\/api\/clientes\/([^/]+)\/portal-consultas$/.exec(caminho);
+    if (portal) {
+      const resultado = await tratarPortalConsultas(publico, admin, tokenDe(req), req.method ?? "", portal[1], () => lerCorpo(req));
+      res.setHeader("cache-control", "no-store");
+      json(res, resultado.status, resultado.corpo);
+      return;
+    }
     if (req.method === "POST" && url === "/api/acesso") {
-      const acesso = await papelDe(tokenDe(req), true);
-      if (acesso.papel) json(res, 200, { papel: acesso.papel, nome: acesso.nome ?? "" });
+      const acesso = await papelDe(tokenDe(req), true, true);
+      if (acesso.papel) json(res, 200, { papel: acesso.papel, nome: acesso.nome ?? "", portalConsultas: acesso.portalConsultas === true });
       else json(res, acesso.status, { message: acesso.message ?? "Sem papel de equipe." });
       return;
     }
@@ -290,4 +301,5 @@ const server = createServer((req, res) => {
 
 server.listen(port, "127.0.0.1", () => {
   console.log(`API de acesso em 127.0.0.1:${port}`);
+  iniciarReenvioPortal(admin);
 });
