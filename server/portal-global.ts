@@ -74,6 +74,10 @@ export function enviarGlobal(db: Db, versao: number): Promise<void> {
   const p = (async () => {
     const r = bancoGlobal(await db.from("erp_portal_global").select("*").eq("versao", versao).maybeSingle());
     if (!r || r.status !== "pendente") return;
+    if (!r.cliente_id) {
+      bancoGlobal(await db.from("erp_portal_global").update({ status: "local", erro: null }).eq("versao", versao).eq("status", "pendente"));
+      return;
+    }
     const alteracao: Row = { ultima_tentativa_em: new Date().toISOString() };
     try {
       const base = process.env.PORTAL_CONSULTAS_URL?.trim();
@@ -224,6 +228,7 @@ export function calcularMesGlobal(
   const originais = linhasDoConsumo(itens, versoes, mes);
   const custos = custosDoConsumo(itens, versoes);
   const linhas = [...originais];
+  const vendas = arredondar(originais.reduce((s, l) => s + l.vendas_centavos, 0));
   if (configMes.faturamento.mensalidade_centavos > 0) {
     const modelo = configMes.produtos.find((p) => p.ativo)?.fiscal ?? configMes.produtos[0]?.fiscal ?? fiscalPadrao("mensalidade");
     const valor = configMes.faturamento.mensalidade_centavos;
@@ -238,7 +243,7 @@ export function calcularMesGlobal(
   const fiscal: CalculoFiscal = calcularFiscal(configFiscal, data, ajuste.linhas, custos);
   const total = (fn: (l: LinhaCalculo) => number) => arredondar(linhas.reduce((s, l) => s + fn(l), 0));
   return {
-    vendas_centavos: total((l) => l.vendas_centavos),
+    vendas_centavos: vendas,
     participacao_acesys_centavos: total((l) => l.participacao_acesys_centavos),
     linhas: ajuste.linhas,
     linhas_originais: linhas,
@@ -262,12 +267,13 @@ export async function receberGlobal(db: Db, e: Row, raw: string): Promise<{ stat
       if (Object.keys(e).some((k) => !["evento_id", "tipo", "contrato"].includes(k))) throw new ErroGlobal(400, "Evento contém campo não permitido.");
       const versoes = await lerVersoesGlobais(db);
       const agora = Date.now();
+      const vigente = versaoVigente(versoes, agora);
       return {
         status: 200,
         corpo: {
           ok: true,
-          configuracao: versaoVigente(versoes, agora)?.evento ?? null,
-          agendadas: versoes.filter((v) => Date.parse(v.configuracao.vigente_desde!) > agora).map((v) => v.evento),
+          configuracao: vigente?.configuracao.pagador.erp_cliente_id ? vigente.evento : null,
+          agendadas: versoes.filter((v) => v.configuracao.pagador.erp_cliente_id && Date.parse(v.configuracao.vigente_desde!) > agora).map((v) => v.evento),
         },
       };
     }

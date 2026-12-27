@@ -121,7 +121,8 @@ describe("parâmetros globais do portal", () => {
       item({ quantidade: 600 }),
       item({ fornecedor: "directdata", quantidade: 400, franquia: 2 }),
     ], versoes, "2027-03", c, c, []);
-    assert.equal(r.vendas_centavos, 1383000);
+    assert.equal(r.vendas_centavos, 1382000);
+    assert.equal(r.fiscal.valor_bruto_centavos, 1174700 + 1000);
     assert.equal(r.custos.find((x) => x.fornecedor === "directdata")?.custo_centavos, 810 * 402);
 
     c.faturamento.mensalidade_centavos = 0;
@@ -141,6 +142,22 @@ describe("parâmetros globais do portal", () => {
     const versoes = [{ versao: 1, configuracao: c, evento: {} }];
     assert.throws(() => linhasDoConsumo(validarItensConsumo([item({ fornecedor: "outro" })]), versoes, "2027-03"));
     assert.throws(() => linhasDoConsumo(validarItensConsumo([item()]), versoes, "2026-12"));
+  });
+
+  it("aceita somente identificadores de fornecedor reconhecidos pelo portal", () => {
+    for (const id of ["novo_fornecedor", "fornecedor2"]) {
+      const c = config();
+      c.vigente_desde = null;
+      c.fornecedores.push({ ...c.fornecedores[0], id, nome: "Novo fornecedor" });
+      serasa(c).fornecedor = id;
+      assert.doesNotThrow(() => validarConfiguracaoGlobal(c, agora));
+    }
+    for (const id of ["Fornecedor", "fornecedor-novo", "1fornecedor", "_fornecedor"]) {
+      const c = config();
+      c.vigente_desde = null;
+      c.fornecedores.push({ ...c.fornecedores[0], id, nome: "Novo fornecedor" });
+      assert.throws(() => validarConfiguracaoGlobal(c, agora), /identificador do fornecedor/);
+    }
   });
 
   it("envia uma configuração global para a Acesys e escolhe a versão vigente", () => {

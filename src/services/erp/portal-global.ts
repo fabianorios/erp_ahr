@@ -290,7 +290,12 @@ export function diaValido(v: unknown): v is string {
 }
 const dia: Regra = (v, n) => diaValido(v) ? v : falha(n, "data inválida");
 const codigo = texto(50, /^[a-z][a-z0-9_]{0,49}$/);
-const fornecedorId = texto(50, /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,49}$/);
+export const PADRAO_FORNECEDOR_PORTAL = /^[a-z][a-z0-9_]{0,49}$/;
+export const MENSAGEM_FORNECEDOR_PORTAL = "Use no identificador do fornecedor letras minúsculas, números ou _, começando por uma letra (até 50 caracteres).";
+const fornecedorId: Regra = (v, n) => {
+  if (typeof v !== "string" || !PADRAO_FORNECEDOR_PORTAL.test(v.trim())) falha(n, MENSAGEM_FORNECEDOR_PORTAL.slice(0, -1));
+  return v.trim();
+};
 const municipio = texto(7, /^\d{7}$/);
 const regime = nulo(escolha(Object.keys(REGIMES)));
 

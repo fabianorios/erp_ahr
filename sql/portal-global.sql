@@ -82,6 +82,14 @@ CREATE TABLE IF NOT EXISTS public.erp_portal_global_comprovantes (
 ALTER TABLE public.erp_portal_faturas_fornecedor
   ADD COLUMN IF NOT EXISTS fiscal jsonb NOT NULL DEFAULT '{}';
 
+ALTER TABLE public.erp_portal_global DROP CONSTRAINT IF EXISTS erp_portal_global_status_check;
+ALTER TABLE public.erp_portal_global ADD CONSTRAINT erp_portal_global_status_check
+  CHECK (status IN ('pendente', 'aplicado', 'agendado', 'ignorado', 'substituido', 'local'));
+
+-- Configurações iniciais inativas, ainda sem pagador, ficam somente no ERP.
+UPDATE public.erp_portal_global SET status = 'local', erro = null
+ WHERE status = 'pendente' AND cliente_id IS NULL;
+
 -- Arquiva o estado anterior, inclusive o status de envio, antes de desativar a configuração por cliente.
 INSERT INTO public.erp_portal_global_arquivo(origem, chave, dados)
 SELECT 'erp_cliente_portal', cliente_id::text || ':' || versao::text, to_jsonb(c)
@@ -148,6 +156,7 @@ DECLARE
   v_evento jsonb := p_evento;
   v_agora text := to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
   v_cliente_ok boolean;
+  v_pagador uuid;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('erp_portal_global'));
   IF NOT EXISTS (SELECT 1 FROM public.user_roles WHERE user_id = p_usuario AND role IN ('admin', 'financeiro')) THEN
@@ -160,6 +169,26 @@ BEGIN
     IF NOT FOUND THEN RAISE EXCEPTION 'PORTAL_CLIENTE_NAO_ENCONTRADO'; END IF;
     IF NOT coalesce(v_cliente_ok, false) THEN RAISE EXCEPTION 'PORTAL_NAO_CLIENTE'; END IF;
   END IF;
+  -- O portal fica vinculado à Acesys informada na primeira configuração enviada.
+  SELECT g.cliente_id INTO v_pagador FROM public.erp_portal_global g
+   WHERE g.cliente_id IS NOT NULL
+   ORDER BY (g.status IN ('aplicado', 'agendado')) DESC, g.versao DESC LIMIT 1;
+  IF v_pagador IS NOT NULL AND v_cliente IS NULL THEN
+    RAISE EXCEPTION 'PORTAL: Mantenha a Acesys como pagadora. Para suspender as consultas, desative o portal.';
+  END IF;
+  IF v_pagador IS NOT NULL AND v_cliente IS DISTINCT FROM v_pagador THEN
+    RAISE EXCEPTION 'PORTAL: O portal já está vinculado a outro cadastro da Acesys. Mantenha o mesmo pagador.';
+  END IF;
+  IF v_cliente IS NULL AND (v_config->>'vigente_desde')::timestamptz > clock_timestamp() THEN
+    RAISE EXCEPTION 'PORTAL: escolha a Acesys antes de agendar uma configuração.';
+  END IF;
+  IF v_cliente IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.erp_portal_global g
+     WHERE g.cliente_id IS NULL AND g.vigente_desde > clock_timestamp()
+  ) THEN
+    RAISE EXCEPTION 'PORTAL: existe uma configuração agendada sem pagador.';
+  END IF;
+
   v_nova := v_atual + 1;
   IF (v_config->>'vigente_desde')::timestamptz <= clock_timestamp() THEN
     v_config := jsonb_set(v_config, '{vigente_desde}', to_jsonb(v_agora));
@@ -173,8 +202,9 @@ BEGIN
   );
   INSERT INTO public.erp_portal_auditoria(cliente_id, acao, autor, dados)
   VALUES (v_cliente, 'global.configuracao', coalesce(p_nome, p_usuario::text), jsonb_build_object('versao', v_nova));
-  RETURN QUERY INSERT INTO public.erp_portal_global(versao, configuracao, corpo, vigente_desde, cliente_id, alterado_por, alterado_por_nome)
-  VALUES (v_nova, v_config, v_evento::text, (v_config->>'vigente_desde')::timestamptz, v_cliente, p_usuario, coalesce(p_nome, ''))
+  RETURN QUERY INSERT INTO public.erp_portal_global(versao, configuracao, corpo, vigente_desde, cliente_id, alterado_por, alterado_por_nome, status)
+  VALUES (v_nova, v_config, v_evento::text, (v_config->>'vigente_desde')::timestamptz, v_cliente, p_usuario, coalesce(p_nome, ''),
+          CASE WHEN v_cliente IS NULL THEN 'local' ELSE 'pendente' END)
   RETURNING *;
 END $$;
 

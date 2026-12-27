@@ -67,7 +67,7 @@ createHmac("sha256", segredo).update(timestamp).update(".").update(corpoBruto).d
 - `evento_id`: texto único de até 120 caracteres.
 - `erp_cliente_id`: UUID do cadastro da **Acesys** em `public.clients`, isto é, o pagador. Não identifica o cliente final.
 - Produtos existentes: `receita_cnpj_base`, `receita_cnpj`, `receita_cpf`, `sintegra`, `serasa`, `spc`, `boa_vista`, `quod`, `protestos`. O ERP pode criar outros códigos no formato `^[a-z][a-z0-9_]{0,49}$`.
-- Fornecedores usam os identificadores do portal: `minhareceita`, `opencnpj`, `bigdatacorp`, `getbyte`, `directdata`, `apibrasil`, ou outro identificador configurado.
+- Fornecedores usam os identificadores do portal: `minhareceita`, `opencnpj`, `bigdatacorp`, `getbyte`, `directdata`, `apibrasil`, ou outro identificador configurado. Os identificadores de fornecedor seguem `^[a-z][a-z0-9_]{0,49}$`.
 
 ### ERP → portal: configuração global
 
@@ -147,6 +147,7 @@ createHmac("sha256", segredo).update(timestamp).update(".").update(corpoBruto).d
 }
 ```
 
+- Uma configuração inicial inativa, ainda sem pagador, fica salva somente no ERP. O portal recebe `configuracao: null` enquanto não houver pagador. Depois de escolher a Acesys, o ERP mantém o mesmo pagador em todas as versões, inclusive quando o portal está inativo.
 - Cada evento é um retrato completo. Produto ausente ou com `ativo: false` fica indisponível. `ativo: false` no nível superior suspende novas consultas para todos.
 - O portal aplica a mesma configuração a todas as empresas, inclusive às novas, sem exigir vínculo individual com `clients.id`.
 - `preco_centavos` é o preço final cobrado pela Acesys do cliente final, com tributos incluídos. A participação da Acesys incide sobre esse preço. Valores unitários de divisão podem ter frações de centavo; o arredondamento ocorre no fechamento.
@@ -253,6 +254,8 @@ Resposta 200:
   "valor_liquido_centavos": 1145332
 }
 ```
+
+`vendas_centavos` corresponde às consultas dos clientes finais, descontados os estornos. A mensalidade entra em `valor_bruto_centavos`.
 
 Sem cobrança, `cobranca_id`, `erp_titulo_id` e `referencia` são `null`. Repetir o mesmo `evento_id` com o mesmo corpo devolve a resposta original com `"duplicado": true`. Mesmo identificador com conteúdo diferente retorna 409.
 

@@ -12,7 +12,7 @@ import { useAuth } from "@/lib/auth-context";
 import { formatBrl } from "@/services/erp/domain";
 import { PRODUTOS_PORTAL, type EventoPortal } from "@/services/erp/portal-consultas";
 import {
-  CREDITOS_FORNECEDOR, REGIMES, fornecedorPadrao, hojeGlobal, periodoFiscal, produtoPadrao,
+  CREDITOS_FORNECEDOR, MENSAGEM_FORNECEDOR_PORTAL, PADRAO_FORNECEDOR_PORTAL, REGIMES, fornecedorPadrao, hojeGlobal, periodoFiscal, produtoPadrao,
   simularProduto, sugerirPreco, validarConfiguracaoGlobal,
   type CalculoFiscal, type ConfiguracaoGlobal, type FiscalProduto, type FornecedorGlobal,
   type PeriodoFiscal, type ProdutoGlobal, type Regime,
@@ -302,6 +302,7 @@ function Editor({ inicial, recarregar }: { inicial: Dados; recarregar: () => Pro
       setPeriodo((p) => Math.min(p, novos.historico[0].configuracao.periodos_fiscais.length - 1));
       const ultimo = novos.historico[0];
       if (ultimo.status === "pendente") toast.warning("Parâmetros salvos no ERP. O envio ao portal está pendente.");
+      else if (ultimo.status === "local") toast.success("Parâmetros salvos no ERP. Escolha a Acesys para enviá-los ao portal.");
       else toast.success(agendado ? "Parâmetros agendados e enviados ao portal." : "Parâmetros salvos e enviados ao portal.");
     } catch (e) {
       setErro(e instanceof Error ? e.message : "Não foi possível salvar.");
@@ -578,12 +579,13 @@ function Editor({ inicial, recarregar }: { inicial: Dados; recarregar: () => Pro
             </Secao>
             <Secao titulo="Adicionar fornecedor">
               <div className={grade}>
-                <Texto texto="Identificador do novo fornecedor" valor={novoFornecedor.id} mudar={(v) => setNovoFornecedor({ ...novoFornecedor, id: v ?? "" })} />
+                <Texto texto="Identificador do novo fornecedor" ajuda="Letras minúsculas, números ou _, começando por uma letra." valor={novoFornecedor.id} mudar={(v) => setNovoFornecedor({ ...novoFornecedor, id: v ?? "" })} />
                 <Texto texto="Nome do novo fornecedor" valor={novoFornecedor.nome} mudar={(v) => setNovoFornecedor({ ...novoFornecedor, nome: v ?? "" })} />
               </div>
               <div><Button type="button" variant="outline" onClick={() => {
                 const id = novoFornecedor.id.trim();
-                if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,49}$/.test(id) || !novoFornecedor.nome.trim()) { setErro("Informe um identificador válido e o nome do fornecedor."); return; }
+                if (!PADRAO_FORNECEDOR_PORTAL.test(id)) { setErro(MENSAGEM_FORNECEDOR_PORTAL); return; }
+                if (!novoFornecedor.nome.trim()) { setErro("Informe o nome do fornecedor."); return; }
                 if (c.fornecedores.some((f) => f.id === id)) { setErro("Já existe um fornecedor com esse identificador."); return; }
                 setErro("");
                 mudar((x) => { x.fornecedores.push(fornecedorPadrao(id, novoFornecedor.nome.trim())); });
@@ -750,6 +752,7 @@ function situacao(v: Versao): string {
     case "pendente": return "Pendente de envio";
     case "aplicado": return "Aplicada no portal";
     case "agendado": return v.configuracao.vigente_desde && Date.parse(v.configuracao.vigente_desde) > Date.now() ? "Agendada no portal" : "Recebida pelo portal";
+    case "local": return "Salva somente no ERP, sem pagador";
     case "ignorado": return "Ignorada pelo portal";
     case "substituido": return "Substituída";
     default: return v.status;
