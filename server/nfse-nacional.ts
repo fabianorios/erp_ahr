@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { MENSAGEM_MIGRACAO_PORTAL } from "./portal-migracao.ts";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
@@ -593,7 +594,7 @@ export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, un
     // A produção restrita aceita somente o leiaute 1.02.
     if (prestador.ambiente === 2) fiscal.leiaute = "1.02";
     const disponivel = await db.from("erp_portal_global_notas").select("id").limit(1);
-    if (disponivel.error) throw new DomainError("Falta atualizar o banco. Rode sql/portal-global.sql no SQL Editor do projeto do ERP.");
+    if (disponivel.error) throw new DomainError(MENSAGEM_MIGRACAO_PORTAL);
   }
   const agora = new Date();
   const emissao = emissaoDps(agora);

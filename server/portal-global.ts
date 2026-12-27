@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { MENSAGEM_MIGRACAO_PORTAL } from "./portal-migracao.ts";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { DomainError } from "../src/services/erp/domain.ts";
 import { idValido, objeto, podeConfigurarPortal } from "../src/services/erp/portal-consultas.ts";
@@ -32,7 +33,7 @@ export function bancoGlobal(r: { data?: any; error: { message: string; code?: st
   if (p) throw new ErroGlobal(409, p[1]);
   if (m.includes("PORTAL_SEM_CENTRO")) throw new ErroGlobal(400, "Cadastre um centro de custo indireto ativo.");
   if (["42P01", "PGRST205", "PGRST202", "42883", "42703", "PGRST204"].includes(r.error.code ?? "")) {
-    throw new ErroGlobal(503, "Falta atualizar o banco. Rode sql/portal-global.sql no SQL Editor do projeto do ERP.");
+    throw new ErroGlobal(503, MENSAGEM_MIGRACAO_PORTAL);
   }
   if (r.error.code === "23505") throw new ErroGlobal(409, "Este registro já existe.");
   console.error("Portal global: erro no banco", r.error.code ?? "", m.slice(0, 200));

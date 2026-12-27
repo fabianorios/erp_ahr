@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { describe, it } from "node:test";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { tratarPortalConsultas } from "../../server/portal-consultas.ts";
+import { tratarPortalGlobal } from "../../server/portal-global.ts";
+import { MENSAGEM_MIGRACAO_PORTAL } from "../../server/portal-migracao.ts";
 import { lerValorPortal, validarConfiguracaoPortal } from "../../src/services/erp/portal-consultas.ts";
 
 const cliente = "0b8e6c1a-3f4d-4a2b-8c7d-9e0f1a2b3c4d";
@@ -141,5 +144,61 @@ describe("configuração do portal de consultas", () => {
     assert.throws(() => validarConfiguracaoPortal({ ...configuracao, vigente_desde: "2020-01-01T00:00:00Z" }));
     assert.throws(() => validarConfiguracaoPortal({ ...configuracao, vigente_desde: "2099-02-30T00:00:00Z" }));
     assert.equal(validarConfiguracaoPortal({ ...configuracao, limite_mensal_centavos: null }).limite_mensal_centavos, null);
+  });
+});
+
+describe("migrações do portal de consultas", () => {
+  it("orienta a instalação completa quando faltam tabelas ou colunas", async () => {
+    for (const [tabelaAusente, code] of [
+      ["clients", "42703"],
+      ["erp_cliente_portal", "PGRST205"],
+      ["erp_portal_global", "42P01"],
+    ]) {
+      const { db, tabelas } = criarBanco();
+      tabelas.erp_portal_precos = [];
+      tabelas.erp_portal_global_meses = [];
+      const incompleto = {
+        from(tabela: string) {
+          if (tabela !== tabelaAusente) return db.from(tabela);
+          const resultado = { data: null, error: { code, message: "estrutura ausente" } };
+          const q: any = {
+            select: () => q, eq: () => q, order: () => q, limit: () => q, range: () => q,
+            maybeSingle: async () => resultado,
+            then: (resolve: (v: unknown) => unknown) => Promise.resolve(resultado).then(resolve),
+          };
+          return q;
+        },
+      } as unknown as SupabaseClient;
+      if (tabelaAusente !== "erp_portal_global") {
+        const r = await tratarPortalConsultas(publico, incompleto, "admin", "GET", cliente);
+        assert.deepEqual(r, { status: 503, corpo: { message: MENSAGEM_MIGRACAO_PORTAL } });
+      }
+      if (tabelaAusente === "erp_portal_global") {
+        const r = await tratarPortalGlobal(publico, incompleto, "admin", "GET", async () => ({}));
+        assert.deepEqual(r, { status: 503, corpo: { message: MENSAGEM_MIGRACAO_PORTAL } });
+      }
+    }
+  });
+
+  it("mantém a instalação completa de acordo com os scripts individuais", () => {
+    const ler = (nome: string) => readFileSync(new URL(`../../sql/${nome}`, import.meta.url), "utf8");
+    const completo = ler("portal-instalacao-completa.sql");
+    const ordem = [
+      "pessoas.sql", "titulos-grupo.sql", "boleto-cora.sql", "boleto-cora-vencimento.sql",
+      "nfse-nacional.sql", "nfse-parcelas.sql", "portal-consultas.sql", "portal-cobranca.sql", "portal-global.sql",
+    ];
+    let anterior = -1;
+    ordem.forEach((nome, i) => {
+      const marcador = `-- ===== ${i + 1}/${ordem.length}: sql/${nome} =====`;
+      const posicao = completo.indexOf(marcador);
+      assert.ok(posicao > anterior, nome);
+      anterior = posicao;
+      const conteudo = ler(nome).split("\n").map((linha) => {
+        if (["BEGIN;", "COMMIT;"].includes(linha.trim())) return "-- Transação individual substituída pela transação única deste arquivo.";
+        if (linha.trim() === "NOTIFY pgrst, 'reload schema';") return "-- Atualização do cache da API feita ao final deste arquivo.";
+        return linha;
+      }).join("\n").trimEnd();
+      assert.ok(completo.includes(conteudo, posicao), `${nome} difere da instalação completa`);
+    });
   });
 });
