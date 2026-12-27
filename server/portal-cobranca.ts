@@ -5,7 +5,9 @@ import { lerConsultaCora, hojeBrasil } from "../src/services/erp/cora.ts";
 import {
   PRODUTOS_PORTAL, idValido, objeto, podeConfigurarPortal,
 } from "../src/services/erp/portal-consultas.ts";
-import { assinarEventoPortal, enviarConfiguracaoPortal } from "./portal-consultas.ts";
+import { assinarEventoPortal } from "./portal-consultas.ts";
+import { bancoGlobal, lerVersoesGlobais, migracaoAusente, receberGlobal } from "./portal-global.ts";
+import { arredondar, calcularFiscal, ehSimples, fimDoMes, validarItensConsumo, versaoVigente, type ConfiguracaoGlobal } from "../src/services/erp/portal-global.ts";
 import { cancelarBoletoAbertoDoTitulo, consultarFaturaCora, emitirBoletoDoTitulo } from "./boleto-cora.ts";
 import { cancelarNfseDoTitulo, emitirNfseECriarTitulo } from "./nfse-nacional.ts";
 import { enviarEmail } from "./email.ts";
@@ -72,6 +74,15 @@ function respostaErro(e: unknown): Resultado {
   if (e instanceof DomainError) return { status: 400, corpo: { message: e.message } };
   console.error("Cobrança do portal: erro inesperado", e instanceof Error ? e.name : "");
   return { status: 500, corpo: { message: "Não foi possível concluir a operação de cobrança." } };
+}
+
+/** Valor efetivamente cobrado no banco. Cobranças anteriores mantêm o valor original. */
+export function valorLiquidoCobranca(c: Record<string, any>): number {
+  return Number(c.contrato) === 2 && c.valor_liquido_centavos != null ? Number(c.valor_liquido_centavos) : Number(c.valor_centavos);
+}
+
+function valorEsperado(c: Record<string, any>): number {
+  return valorLiquidoCobranca(c) - (Number(c.contrato) === 2 ? Number(c.split_cbs_centavos ?? 0) + Number(c.split_ibs_centavos ?? 0) : 0);
 }
 
 const texto = (v: unknown, max = 200): v is string => typeof v === "string" && v.trim().length > 0 && v.length <= max;
@@ -171,6 +182,35 @@ async function enviarAoPortal(corpo: string): Promise<Row> {
   return dados;
 }
 
+function fiscalFornecedor(c: ConfiguracaoGlobal, id: string, mes: string, valor: number, d: Row): Row {
+  const f = c.fornecedores.find((x) => x.id === id);
+  if (!f) return {};
+  const p = c.periodos_fiscais.filter((x) => x.inicio <= fimDoMes(mes)).sort((a, b) => b.inicio.localeCompare(a.inicio))[0];
+  if (!p) return {};
+  let credito = 0;
+  if (p.regime_ahr) {
+    const r = calcularFiscal(c, fimDoMes(mes), [], [{ fornecedor: id, quantidade: 0, custo_centavos: valor }]);
+    credito = r.credito_cbs + r.credito_ibs + r.credito_pis_cofins;
+  }
+  const fornecedorSimples = f.credito === "simples_iii" || f.credito === "simples_v";
+  const reter = !!p.regime_ahr && !ehSimples(p.regime_ahr) && !fornecedorSimples;
+  let irrf = reter ? arredondar(valor * f.retencao_irrf_percentual / 100) : 0;
+  let csll = reter ? arredondar(valor * f.retencao_csll_percentual / 100) : 0;
+  if (irrf <= p.dispensa_retencao_centavos) irrf = 0;
+  if (csll <= p.dispensa_retencao_centavos) csll = 0;
+  // Valores destacados na nota do fornecedor podem ser informados pelo financeiro.
+  if (d.credito_centavos !== undefined && d.credito_centavos !== null) {
+    exigir(centavos(d.credito_centavos) && d.credito_centavos <= valor, "Crédito da nota do fornecedor inválido.");
+    credito = d.credito_centavos;
+  }
+  return {
+    regime_fornecedor: f.credito, regime_ahr: p.regime_ahr, periodo_fiscal: p.inicio,
+    credito_centavos: credito, credito_informado: d.credito_centavos != null,
+    retencao_irrf_centavos: irrf, retencao_csll_centavos: csll,
+    valor_liquido_centavos: valor - irrf - csll,
+  };
+}
+
 export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) {
   const externoHabilitado = () => servicos !== reais || process.env.PORTAL_COBRANCA_HABILITADA === "true";
   let fila: Promise<void> | null = null;
@@ -264,7 +304,13 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
         const atual = await obter(c.id);
         await servicos.email(contato, `Cobrança - ${c.descricao}`, [
           c.descricao,
-          `Valor: ${formatBrl(Number(c.valor_centavos))}`,
+          ...(Number(c.contrato) === 2 ? [
+            `Valor bruto: ${formatBrl(Number(c.valor_centavos))}`,
+            ...Object.entries((c.dados?.fiscal?.retencoes ?? {}) as Record<string, number>)
+              .filter(([, v]) => Number(v) > 0)
+              .map(([k, v]) => `Retenção ${k.toUpperCase()}: ${formatBrl(Number(v))}`),
+            `Valor líquido: ${formatBrl(valorLiquidoCobranca(c))}`,
+          ] : [`Valor: ${formatBrl(Number(c.valor_centavos))}`]),
           `Vencimento: ${String(atual.vencimento).slice(0, 10).split("-").reverse().join("/")}`,
           c.meio === "pix" && b?.pix_emv ? `Pix copia e cola: ${b.pix_emv}` : "",
           c.meio === "boleto" && b?.linha_digitavel ? `Linha digitável: ${b.linha_digitavel}` : "",
@@ -283,7 +329,7 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
     const consulta = lerConsultaCora(await servicos.consultar(String(b.cora_invoice_id)));
     if (consulta.status === "PAID") {
       if (c.status === "paga" || c.status === "estornada") return;
-      if (consulta.totalPaidCents !== Number(c.valor_centavos) || c.status === "cancelada") {
+      if (consulta.totalPaidCents !== valorEsperado(c) || c.status === "cancelada") {
         ok(await db.from("erp_portal_cobrancas").update({
           divergencia: `A Cora informou pagamento de ${formatBrl(consulta.totalPaidCents)}, incompatível com a cobrança. O portal não foi creditado.`,
           atualizado_em: new Date().toISOString(),
@@ -373,6 +419,22 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
       if (!verificarAssinaturaPortal(raw, timestamp, assinatura)) return { status: 401, corpo: { message: "Assinatura inválida ou mensagem expirada." } };
       let e: unknown;
       try { e = JSON.parse(raw); } catch { throw new Erro(400, "Dados inválidos."); }
+      exigir(obj(e), "Evento inválido.");
+      if (e.contrato !== undefined) {
+        const global = await receberGlobal(db, e, raw);
+        if (global.status === 200 && global.corpo?.cobranca_id && !global.corpo.duplicado) {
+          const c = await obter(global.corpo.cobranca_id);
+          if (c.configuracao?.faturamento?.emissao === "automatica" && externoHabilitado()) {
+            try { await bloqueado(c.id, (atual) => emitir(atual, "Automático")); } catch { /* erro registrado */ }
+          }
+          await notaAutomatica(c.id);
+          await entregarSemFalhar();
+        }
+        return global;
+      }
+      if (["recarga.solicitada", "fechamento.criado", "consumo.resumo", "configuracao.consultar"].includes(String(e.tipo))) {
+        return { status: 410, corpo: { message: "A integração por cliente foi encerrada. Envie o consumo mensal agregado com contrato 2." } };
+      }
       validarEventoPortal(e);
       const hash = createHash("sha256").update(raw).digest("hex");
 
@@ -446,101 +508,103 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
     return true;
   }
 
-  async function consultarPortal(clienteId: string, mes: string): Promise<Row> {
-    const r = await enviarAoPortal(JSON.stringify({
-      evento_id: randomUUID(), tipo: "conciliacao.consultar", erp_cliente_id: clienteId, mes,
-    }));
-    exigir(r.status === "ok" && Array.isArray(r.cobrancas), "O portal retornou uma conciliação inválida.", 502);
-    return r;
-  }
-
-  async function conciliar(clienteId: string, mes: string, autor: string): Promise<Row> {
-    const portal = await consultarPortal(clienteId, mes);
-    const todas: Row[] = ok(await db.from("erp_portal_cobrancas").select("*").eq("cliente_id", clienteId).order("criado_em", { ascending: false }));
-    const inicio = Date.parse(`${mes}-01T00:00:00-03:00`);
-    const [ano, m] = mes.split("-").map(Number);
-    const proximo = m === 12 ? `${ano + 1}-01` : `${ano}-${String(m + 1).padStart(2, "0")}`;
-    const fim = Date.parse(`${proximo}-01T00:00:00-03:00`);
-    const doMes = todas.filter((c) => c.tipo !== "consumo_fiscal" && Date.parse(c.criado_em) >= inicio && Date.parse(c.criado_em) < fim);
-
+  async function conciliarGlobal(mes: string, autor: string): Promise<Row> {
+    const versoes = await lerVersoesGlobais(db);
+    const fim = Date.parse(`${fimDoMes(mes)}T23:59:59.999-03:00`);
+    const v = versaoVigente(versoes, fim) ?? versaoVigente(versoes);
+    const resumo = bancoGlobal(await db.from("erp_portal_global_meses").select("*").eq("mes", mes).maybeSingle());
+    const clienteId: string | null = resumo?.cliente_id ?? v?.configuracao.pagador.erp_cliente_id ?? null;
+    exigir(clienteId, "Escolha a Acesys nos parâmetros globais.");
+    const consultar = async () => {
+      const r = await enviarAoPortal(JSON.stringify({
+        evento_id: randomUUID(), tipo: "conciliacao.consultar", contrato: 2, erp_cliente_id: clienteId, mes,
+      }));
+      exigir(r.status === "ok" && r.contrato === 2 && Array.isArray(r.cobrancas) && Array.isArray(r.itens),
+        "O portal retornou uma conciliação inválida.", 502);
+      validarItensConsumo(r.itens);
+      return r;
+    };
+    await consultar();
+    const todas: Row[] = bancoGlobal(await db.from("erp_portal_cobrancas").select("*").eq("contrato", 2).eq("dados->>mes", mes));
     const errosBanco: string[] = [];
     if (externoHabilitado()) {
-      for (const c of todas.filter((x) => x.status === "emitida" && x.tipo !== "consumo_fiscal").slice(0, 100)) {
+      for (const c of todas.filter((x) => x.status === "emitida")) {
         try { await bloqueado(c.id, verificarBanco); } catch (e) { errosBanco.push(`${c.descricao}: ${mensagem(e)}`); }
       }
     }
     await entregarSemFalhar();
-    const atualPortal = await consultarPortal(clienteId, mes);
-    portal.cobrancas = atualPortal.cobrancas;
-    portal.carteira = atualPortal.carteira;
-    portal.resumo = atualPortal.resumo;
-    portal.consultas = atualPortal.consultas;
-
-    const atualizadas: Row[] = ok(await db.from("erp_portal_cobrancas").select("*").eq("cliente_id", clienteId));
-    const ids = new Set(doMes.map((c) => c.id));
-    const erp = atualizadas.filter((c) => ids.has(c.id));
+    const portal = await consultar();
+    const erp: Row[] = bancoGlobal(await db.from("erp_portal_cobrancas").select("*").eq("contrato", 2).eq("dados->>mes", mes));
     const divergencias: { referencia: string; mensagem: string }[] = [];
-    const mapaPortal = new Map<string, Row>(portal.cobrancas.map((c: Row) => [String(c.referencia), c]));
+    const mapa = new Map<string, Row>();
+    for (const p of portal.cobrancas as unknown[]) {
+      exigir(obj(p) && typeof p.referencia === "string", "Cobrança inválida na conciliação.", 502);
+      mapa.set(p.referencia, p);
+    }
     for (const c of erp) {
-      const p = mapaPortal.get(c.referencia);
+      const p = mapa.get(c.referencia);
       if (!p) {
+        // Uma cobrança cancelada antes de ser emitida não chega a ser enviada ao portal como emitida.
+        if (c.status === "aguardando_aprovacao" || c.status === "cancelada") {
+          if (c.divergencia) divergencias.push({ referencia: c.referencia, mensagem: c.divergencia });
+          continue;
+        }
         divergencias.push({ referencia: c.referencia, mensagem: "Cobrança existe no ERP e não foi encontrada no portal neste mês." });
         continue;
       }
-      mapaPortal.delete(c.referencia);
+      mapa.delete(c.referencia);
       const esperado = c.status === "aguardando_aprovacao" ? ["solicitada"] : [c.status];
-      if (Number(c.valor_centavos) !== Number(p.valor_centavos)) {
+      if (valorLiquidoCobranca(c) !== Number(p.valor_centavos)) {
         divergencias.push({ referencia: c.referencia, mensagem: "Valores diferentes entre ERP e portal." });
       } else if (!esperado.includes(p.status)) {
         divergencias.push({ referencia: c.referencia, mensagem: `Situação no ERP: ${c.status}; no portal: ${p.status}.` });
       }
       if (c.divergencia) divergencias.push({ referencia: c.referencia, mensagem: c.divergencia });
     }
-    for (const p of mapaPortal.values()) {
-      const outra = atualizadas.find((c) => c.referencia === p.referencia);
-      if (!outra) divergencias.push({ referencia: String(p.referencia), mensagem: "Cobrança existe no portal e não chegou ao ERP." });
-      else if (outra.status !== p.status && !(outra.status === "aguardando_aprovacao" && p.status === "solicitada")) {
-        divergencias.push({ referencia: String(p.referencia), mensagem: `Situação no ERP: ${outra.status}; no portal: ${p.status}.` });
+    for (const p of mapa.values()) {
+      divergencias.push({ referencia: String(p.referencia), mensagem: "Cobrança existe no portal e não chegou ao ERP." });
+    }
+    const normalizar = (itens: Row[]) => {
+      const m = new Map<string, Row>();
+      for (const i of itens) m.set(`${i.produto}|${i.versao_configuracao}|${i.fornecedor}`, i);
+      return m;
+    };
+    const a = normalizar(resumo?.dados?.itens ?? []);
+    const b = normalizar(portal.itens);
+    for (const k of new Set([...a.keys(), ...b.keys()])) {
+      const x = a.get(k), y = b.get(k);
+      if (!x || !y || ["quantidade", "franquia", "quantidade_estornada"].some((campo) => Number(x[campo]) !== Number(y[campo]))
+        || (x.custo_centavos !== undefined && y.custo_centavos !== undefined && Number(x.custo_centavos) !== Number(y.custo_centavos))) {
+        divergencias.push({ referencia: k.split("|")[0], mensagem: "Consumo diferente entre o resumo do ERP e o portal." });
       }
     }
-
-    if (objeto(portal.resumo)) {
-      const s = portal.resumo;
-      const evento = { ...s, evento_id: randomUUID(), tipo: "consumo.resumo", erp_cliente_id: clienteId, mes };
-      validarEventoPortal(evento);
-      ok(await db.from("erp_portal_resumos").upsert({
-        cliente_id: clienteId, mes,
-        dados: {
-          mes, quantidade: s.quantidade, consumido_centavos: s.consumido_centavos,
-          consumido_pre_pago_centavos: s.consumido_pre_pago_centavos ?? 0,
-          estornado_centavos: s.estornado_centavos,
-          custos: (s.custos as Row[]).map((c: Row) => ({ fornecedor: c.fornecedor, quantidade: c.quantidade, custo_centavos: c.custo_centavos })),
-          carteira: portal.carteira ?? {},
-        },
-        atualizado_em: new Date().toISOString(),
-      }, { onConflict: "cliente_id,mes" }));
-    }
-    ok(await db.from("erp_portal_auditoria").insert({
-      cliente_id: clienteId, acao: "conciliacao", autor,
-      dados: { mes, divergencias: divergencias.length },
+    bancoGlobal(await db.from("erp_portal_auditoria").insert({
+      cliente_id: clienteId, acao: "conciliacao", autor, dados: { mes, contrato: 2, divergencias: divergencias.length },
     }));
-    return {
-      mes, carteira: portal.carteira ?? null,
-      consultas: Array.isArray(portal.consultas) ? portal.consultas.map((c: Row) => ({
-        consulta_id: String(c.consulta_id), criado_em: String(c.criado_em), modalidade: String(c.modalidade),
-        valor_centavos: Number(c.valor_centavos), estornada: c.estornada === true,
-      })) : [],
-      divergencias, errosBanco,
-    };
+    return { mes, carteira: null, consultas: [], divergencias, errosBanco };
   }
 
-  async function listar(clienteId: string, mes: string): Promise<Row> {
+  async function listar(clienteId: string, mes: string, global = false): Promise<Row> {
+    let qCobrancas = db.from("erp_portal_cobrancas").select("*");
+    let qSaida = db.from("erp_portal_saida").select("id,evento_id,status,erro,tentativas,criado_em");
+    let qAuditoria = db.from("erp_portal_auditoria").select("*");
+    if (global) {
+      qCobrancas = qCobrancas.eq("contrato", 2);
+      qAuditoria = qAuditoria.or(`cliente_id.is.null,cliente_id.eq.${clienteId}`);
+      qSaida = qSaida.eq("cliente_id", clienteId);
+    } else {
+      qCobrancas = qCobrancas.eq("cliente_id", clienteId);
+      qSaida = qSaida.eq("cliente_id", clienteId);
+      qAuditoria = qAuditoria.eq("cliente_id", clienteId);
+    }
     const [cobrancas, resumos, saida, precos, auditoria, faturas, centros] = await Promise.all([
-      db.from("erp_portal_cobrancas").select("*").eq("cliente_id", clienteId).order("criado_em", { ascending: false }).limit(200),
-      db.from("erp_portal_resumos").select("*").eq("cliente_id", clienteId).eq("mes", mes).maybeSingle(),
-      db.from("erp_portal_saida").select("id,evento_id,status,erro,tentativas,criado_em").eq("cliente_id", clienteId).eq("status", "pendente").order("id").limit(100),
+      qCobrancas.order("criado_em", { ascending: false }).limit(200),
+      global
+        ? db.from("erp_portal_global_meses").select("*").eq("mes", mes).maybeSingle()
+        : db.from("erp_portal_resumos").select("*").eq("cliente_id", clienteId).eq("mes", mes).maybeSingle(),
+      qSaida.eq("status", "pendente").order("id").limit(100),
       db.from("erp_portal_precos").select("*").order("produto"),
-      db.from("erp_portal_auditoria").select("*").eq("cliente_id", clienteId).order("id", { ascending: false }).limit(50),
+      qAuditoria.order("id", { ascending: false }).limit(50),
       db.from("erp_portal_faturas_fornecedor").select("*").eq("mes", mes).order("criado_em"),
       db.from("erp_centros_custo").select("id,nome,ativo").order("nome"),
     ]);
@@ -549,13 +613,24 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
     const boletos: Row[] = titulos.length ? ok(await db.from("erp_boletos").select("conta_receber_id,status,pix_emv,linha_digitavel").in("conta_receber_id", titulos)) : [];
     const fs: Row[] = ok(faturas);
     const rateios: Row[] = fs.length ? ok(await db.from("erp_portal_rateios").select("*").in("fatura_id", fs.map((f) => f.id))) : [];
+    let comprovantes: Row[] = [];
+    let notas: Row[] = [];
+    if (lista.some((c) => Number(c.contrato) === 2)) {
+      const ids = lista.filter((c) => Number(c.contrato) === 2).map((c) => c.id);
+      comprovantes = bancoGlobal(await db.from("erp_portal_global_comprovantes").select("*").in("cobranca_id", ids));
+      const ts = lista.filter((c) => Number(c.contrato) === 2 && c.titulo_id).map((c) => c.titulo_id);
+      if (ts.length) notas = bancoGlobal(await db.from("erp_portal_global_notas").select("conta_receber_id,numero,chave,dados,criado_em").in("conta_receber_id", ts));
+    }
+    const resumo = ok(resumos);
     return {
       cobrancas: lista.map((c) => ({
         ...c,
         configuracao: undefined,
         boleto: boletos.find((b) => b.conta_receber_id === c.titulo_id) ?? null,
+        comprovantes: comprovantes.filter((x) => x.cobranca_id === c.id),
+        nota_fiscal: notas.filter((x) => x.conta_receber_id === c.titulo_id).at(-1) ?? null,
       })),
-      resumo: ok(resumos)?.dados ?? null,
+      resumo: global ? (resumo ? { ...resumo.dados, calculo: resumo.calculo, cobranca_id: resumo.cobranca_id } : null) : resumo?.dados ?? null,
       pendentes: ok(saida),
       precos: ok(precos),
       auditoria: ok(auditoria),
@@ -580,6 +655,13 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
   async function tratar(publico: Db, token: string, metodo: string, clienteId: string, url: URL, lerCorpo: () => Promise<unknown>): Promise<Resultado> {
     try {
       const autor = await autenticar(publico, token);
+      const global = clienteId === "global";
+      if (global) {
+        const versoes = await lerVersoesGlobais(db);
+        clienteId = versaoVigente(versoes)?.configuracao.pagador.erp_cliente_id
+          ?? [...versoes].reverse().find((v) => v.configuracao.pagador.erp_cliente_id)?.configuracao.pagador.erp_cliente_id
+          ?? "00000000-0000-0000-0000-000000000000";
+      }
       exigir(idValido(clienteId), "Cliente inválido.");
       clienteId = clienteId.toLowerCase();
       let d: Row = {};
@@ -594,7 +676,7 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
       }
       const mes = d.mes ?? url.searchParams.get("mes") ?? hojeBrasil().slice(0, 7);
       exigir(mesValido(mes), "Mês inválido.");
-      if (metodo === "GET") return { status: 200, corpo: await listar(clienteId, mes) };
+      if (metodo === "GET") return { status: 200, corpo: await listar(clienteId, mes, global) };
 
       let extra: Row = {};
       const motivo = () => {
@@ -602,7 +684,7 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
         return d.motivo.trim();
       };
       const daCobranca = <T>(fn: (c: Row) => Promise<T>) => bloqueado(d.id, async (c) => {
-        exigir(c.cliente_id === clienteId, "Cobrança não encontrada.", 404);
+        exigir(global ? Number(c.contrato) === 2 : c.cliente_id === clienteId, "Cobrança não encontrada.", 404);
         return fn(c);
       });
 
@@ -619,11 +701,50 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
           break;
         case "baixa_manual":
           await daCobranca(async (c) => {
-            exigir(d.valor_centavos === Number(c.valor_centavos), "O valor recebido deve ser igual ao valor da cobrança.");
             exigir(texto(d.comprovante, 200), "Informe a referência do comprovante.");
-            await transicao(c.id, "baixa_manual", { comprovante: d.comprovante }, autor);
+            if (Number(c.contrato) === 2) {
+              const cbs = d.split_cbs_centavos ?? 0;
+              const ibs = d.split_ibs_centavos ?? 0;
+              exigir(centavos(cbs) && centavos(ibs), "Valores de split payment inválidos.");
+              const novo = cbs + ibs > 0;
+              const esperado = novo ? valorLiquidoCobranca(c) - cbs - ibs : valorEsperado(c);
+              exigir(d.valor_centavos === esperado, "O valor recebido deve ser igual ao valor líquido da cobrança, descontado o split payment comprovado.");
+              await transicao(c.id, "baixa_manual", {
+                comprovante: d.comprovante, split_cbs_centavos: cbs, split_ibs_centavos: ibs,
+                split_tipo: d.split_tipo === "recolhimento_direto" ? "recolhimento_direto" : "split_payment",
+              }, autor);
+            } else {
+              exigir(d.valor_centavos === Number(c.valor_centavos), "O valor recebido deve ser igual ao valor da cobrança.");
+              await transicao(c.id, "baixa_manual", { comprovante: d.comprovante }, autor);
+            }
           });
           await notaAutomatica(d.id);
+          break;
+        case "split":
+          await daCobranca(async (c) => {
+            exigir(Number(c.contrato) === 2, "Split payment disponível somente para a fatura mensal da Acesys.");
+            exigir(centavos(d.split_cbs_centavos) && centavos(d.split_ibs_centavos), "Valores de split payment inválidos.");
+            exigir(texto(d.comprovante, 200), "Informe a referência do comprovante.");
+            bancoGlobal(await db.rpc("erp_portal_global_split", {
+              p_id: c.id, p_cbs: d.split_cbs_centavos, p_ibs: d.split_ibs_centavos,
+              p_comprovante: d.comprovante, p_autor: autor,
+              p_tipo: d.split_tipo === "recolhimento_direto" ? "recolhimento_direto" : "split_payment",
+            }));
+          });
+          await notaAutomatica(d.id);
+          break;
+        case "comprovante_retencao":
+          await daCobranca(async (c) => {
+            exigir(Number(c.contrato) === 2, "Comprovante disponível somente para a fatura mensal da Acesys.");
+            exigir(["irrf", "csll", "pis", "cofins", "iss", "inss"].includes(d.tributo), "Tributo inválido.");
+            const valor = Number(c.dados?.fiscal?.retencoes?.[d.tributo] ?? 0);
+            exigir(valor > 0, "Esta cobrança não possui retenção desse tributo.");
+            exigir(texto(d.comprovante, 200), "Informe a referência do comprovante.");
+            bancoGlobal(await db.from("erp_portal_global_comprovantes").insert({
+              cobranca_id: c.id, tipo: "retencao", tributo: d.tributo, valor_centavos: valor,
+              comprovante: d.comprovante, autor,
+            }));
+          });
           break;
         case "cancelar_banco":
           await daCobranca(async (c) => {
@@ -703,61 +824,33 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
           });
           break;
         }
-        case "nfse_consumo": {
-          exigir(externoHabilitado(), "A emissão de NFS-e do portal está desativada no servidor (PORTAL_COBRANCA_HABILITADA).", 409);
-          exigir(mes < hojeBrasil().slice(0, 7), "A NFS-e do consumo só pode ser emitida depois do encerramento do mês.");
-          const fiscal = ok(await db.rpc("erp_portal_criar_fiscal", { p_cliente: clienteId, p_mes: mes, p_autor: autor }));
-          await bloqueado(fiscal.id, (c) => emitirNota(c, autor));
-          break;
-        }
+        case "nfse_consumo":
+          throw new Erro(410, "A NFS-e do consumo pré-pago pertence à integração anterior.");
         case "conciliar":
-          extra = { conciliacao: await conciliar(clienteId, mes, autor) };
+          extra = { conciliacao: await conciliarGlobal(mes, autor) };
           break;
         case "reenviar":
           break;
         case "estornar_consulta":
-        case "regularizar": {
-          const m = motivo();
-          let evento: Row;
-          if (d.acao === "estornar_consulta") {
-            exigir(texto(d.consulta_id, 120), "Consulta inválida.");
-            evento = { tipo: "consulta.estornada", consulta_id: d.consulta_id, motivo: m };
-          } else {
-            exigir(centavos(d.valor_centavos, 1) && texto(d.comprovante, 200), "Informe o valor e a referência do comprovante.");
-            const atual = await consultarPortal(clienteId, mes);
-            const divida = Number(atual.carteira?.divida_estorno_centavos ?? 0);
-            exigir(divida >= Number(d.valor_centavos), "O valor informado é maior que a dívida de estorno registrada no portal.", 409);
-            ok(await db.rpc("erp_portal_regularizar", {
-              p_cliente: clienteId,
-              p_dados: { valor_centavos: d.valor_centavos, motivo: m, comprovante: d.comprovante },
-              p_autor: autor,
-            }));
-            break;
-          }
-          ok(await db.rpc("erp_portal_enfileirar", { p_cliente: clienteId, p_evento: evento }));
-          ok(await db.from("erp_portal_auditoria").insert({ cliente_id: clienteId, acao: d.acao, autor, dados: { ...evento, comprovante: d.comprovante ?? null } }));
-          break;
-        }
-        case "precos": {
-          exigir(objeto(d.precos), "Tabela de preços inválida.");
-          for (const [produto, preco] of Object.entries(d.precos)) {
-            exigir(Object.hasOwn(PRODUTOS_PORTAL, produto) && centavos(preco), "Preço padrão inválido.");
-          }
-          const resultado = ok(await db.rpc("erp_portal_salvar_precos", {
-            p_precos: d.precos, p_autor: autor, p_cliente: clienteId,
-          }));
-          const pendentes = ok(await db.from("erp_cliente_portal").select("*").eq("status", "pendente").limit(100));
-          for (const linha of pendentes as Parameters<typeof enviarConfiguracaoPortal>[1][]) {
-            await enviarConfiguracaoPortal(db, linha);
-          }
-          extra = { atualizacaoPrecos: resultado };
-          break;
-        }
+        case "regularizar":
+          throw new Erro(410, "Os estornos das consultas dos clientes finais são feitos pela Acesys e informados no resumo mensal.");
+        case "precos":
+          throw new Erro(410, "Altere os preços em Parâmetros globais do portal de consultas.");
         case "fornecedor": {
           exigir(texto(d.fornecedor, 100) && texto(d.numero, 100) && centavos(d.valor_centavos, 1)
             && idValido(d.centro_custo) && diaValido(d.vencimento), "Informe fornecedor, número, valor, centro de custo e vencimento.");
+          let fiscal: Row | undefined;
+          const consultaGlobal = await db.from("erp_portal_global").select("versao").limit(1);
+          if (consultaGlobal.error && !migracaoAusente(consultaGlobal.error)) bancoGlobal(consultaGlobal);
+          if (!consultaGlobal.error) {
+            const v = versaoVigente(await lerVersoesGlobais(db));
+            if (v) fiscal = fiscalFornecedor(v.configuracao, d.fornecedor.trim(), mes, d.valor_centavos, d);
+          }
           ok(await db.rpc("erp_portal_registrar_fornecedor", {
-            p_dados: { fornecedor: d.fornecedor.trim(), numero: d.numero.trim(), mes, valor_centavos: d.valor_centavos, centro_custo: d.centro_custo, vencimento: d.vencimento },
+            p_dados: {
+              fornecedor: d.fornecedor.trim(), numero: d.numero.trim(), mes, valor_centavos: d.valor_centavos,
+              centro_custo: d.centro_custo, vencimento: d.vencimento, ...(fiscal ? { fiscal } : {}),
+            },
             p_autor: autor,
           }));
           break;
@@ -766,7 +859,7 @@ export function criarCobrancaPortal(db: Db, servicos: ServicosCobranca = reais) 
           throw new Erro(400, "Operação não reconhecida.");
       }
       await entregarSemFalhar();
-      return { status: 200, corpo: { ...await listar(clienteId, mes), ...extra } };
+      return { status: 200, corpo: { ...await listar(clienteId, mes, global), ...extra } };
     } catch (e) {
       return respostaErro(e);
     }

@@ -8,6 +8,7 @@ import { executarGravacao } from "./gravacoes.ts";
 import { gerarPdfDaProposta } from "./proposta-pdf.ts";
 import { executarVisita, gerarPdfDaVisita } from "./visitas.ts";
 import { iniciarReenvioPortal, tratarPortalConsultas } from "./portal-consultas.ts";
+import { tratarPortalGlobal } from "./portal-global.ts";
 import { criarCobrancaPortal } from "./portal-cobranca.ts";
 import { podeConfigurarPortal } from "../src/services/erp/portal-consultas.ts";
 
@@ -221,6 +222,21 @@ const server = createServer((req, res) => {
       json(res, resultado.status, resultado.corpo);
       return;
     }
+    if (caminho === "/api/portal-consultas/global") {
+      const resultado = await tratarPortalGlobal(publico, admin, tokenDe(req), req.method ?? "", () => lerCorpo(req));
+      res.setHeader("cache-control", "no-store");
+      json(res, resultado.status, resultado.corpo);
+      return;
+    }
+    if (caminho === "/api/portal-consultas/global/cobrancas") {
+      const resultado = await cobrancaPortal.tratar(
+        publico, tokenDe(req), req.method ?? "", "global",
+        new URL(url, "http://localhost"), () => lerCorpo(req),
+      );
+      res.setHeader("cache-control", "no-store");
+      json(res, resultado.status, resultado.corpo);
+      return;
+    }
     const cobrancas = /^\/api\/clientes\/([^/]+)\/portal-cobrancas$/.exec(caminho);
     if (cobrancas) {
       const resultado = await cobrancaPortal.tratar(
@@ -233,7 +249,7 @@ const server = createServer((req, res) => {
     }
     const portal = /^\/api\/clientes\/([^/]+)\/portal-consultas$/.exec(caminho);
     if (portal) {
-      const resultado = await tratarPortalConsultas(publico, admin, tokenDe(req), req.method ?? "", portal[1], () => lerCorpo(req));
+      const resultado = await tratarPortalConsultas(publico, admin, tokenDe(req), req.method ?? "", portal[1]);
       res.setHeader("cache-control", "no-store");
       json(res, resultado.status, resultado.corpo);
       return;

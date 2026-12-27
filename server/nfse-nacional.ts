@@ -6,10 +6,12 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import forge from "node-forge";
 import { SignedXml } from "xml-crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { DomainError, centsToReais } from "../src/services/erp/domain.ts";
+import { DomainError, centsToReais, reaisToCents } from "../src/services/erp/domain.ts";
 import {
   ambienteNfse,
+  ambienteDaBase,
   codigoIbgeConhecido,
+  codigoTributacaoNacional,
   emissaoDps,
   instanteBrasil,
   lerCancelamentoAceito,
@@ -26,6 +28,12 @@ import {
   type TituloNascido,
 } from "../src/services/erp/nfse-nacional.ts";
 import { cancelarBoletoAbertoDoTitulo, diretorioNfse, gravarPdfEm } from "./boleto-cora.ts";
+import { criarFiscalNfse, type FiscalNfse } from "../src/services/erp/nfse-fiscal.ts";
+import {
+  calcularFiscal, fimDoMes, fiscalPadrao, hojeGlobal, periodoFiscal, verificarNotaUnica, versaoVigente,
+  type CalculoFiscal, type ConfiguracaoGlobal, type FiscalProduto, type LinhaCalculo,
+} from "../src/services/erp/portal-global.ts";
+import { migracaoAusente } from "./portal-global.ts";
 import { pdfDaNota } from "./danfse-pdf.ts";
 
 type Banco = SupabaseClient;
@@ -426,7 +434,7 @@ export function abrirPfx(pfx: Buffer, senha: string, caminho?: string): Certific
   }
 }
 
-function configPrestador(): {
+function configPrestador(fiscal?: FiscalNfse): {
   base: string;
   ambiente: 1 | 2;
   cnpj: string;
@@ -444,10 +452,12 @@ function configPrestador(): {
   if (!certPath || !senha.trim()) throw new DomainError("O certificado A1 da NFS-e não está configurado no servidor.");
   const serie = (process.env.NFSE_SERIE_DPS ?? "").trim();
   if (!serie) throw new DomainError("A série da DPS não está configurada.");
-  const codigoServico = (process.env.NFSE_ITEM_SERVICO ?? "").trim();
-  const codigoMunicipal = (process.env.NFSE_CODIGO_TRIBUTACAO ?? "").trim();
-  const cNbs = (process.env.NFSE_CODIGO_NBS ?? "").trim();
-  const aliquota = (process.env.NFSE_ALIQUOTA_ISS ?? "").trim();
+  const codigoServico = fiscal?.fiscal.codigo_tributacao_nacional || (process.env.NFSE_ITEM_SERVICO ?? "").trim();
+  const codigoMunicipal = fiscal?.fiscal.codigo_tributacao_municipal || (process.env.NFSE_CODIGO_TRIBUTACAO ?? "").trim();
+  const cNbs = fiscal?.fiscal.codigo_nbs || (process.env.NFSE_CODIGO_NBS ?? "").trim();
+  const aliquota = fiscal
+    ? (fiscal.fiscal.iss_percentual ?? fiscal.calculo.periodo.iss_percentual).toFixed(2)
+    : (process.env.NFSE_ALIQUOTA_ISS ?? "").trim();
   if (!codigoServico) throw new DomainError("O item de serviço da NFS-e não está configurado.");
   if (!codigoMunicipal) throw new DomainError("O código de tributação municipal da NFS-e não está configurado.");
   if (!cNbs) throw new DomainError("O código NBS da NFS-e não está configurado.");
@@ -468,7 +478,7 @@ function configPrestador(): {
     cNbs,
     aliquota,
     serie,
-    cMun: (process.env.NFSE_CODIGO_MUNICIPIO ?? "").trim(),
+    cMun: fiscal?.municipio || (process.env.NFSE_CODIGO_MUNICIPIO ?? "").trim(),
     chave: aberto.chave,
     certificado: aberto.certificado,
   };
@@ -483,6 +493,82 @@ async function codigoTomador(cidade: string, uf: string, cep: string): Promise<s
   const json = (await resposta.json()) as { ibge?: string; erro?: boolean };
   if (json.erro || !/^\d{7}$/.test(json.ibge ?? "")) throw new DomainError("Não foi possível identificar o município do cliente.");
   return json.ibge ?? "";
+}
+
+export function baseNfse(base: string, leiaute: "1.01" | "1.02"): string {
+  if (leiaute === "1.02" && ambienteDaBase(base) === 1) return "https://sefin.nfse.gov.br/v2";
+  return base;
+}
+
+async function leiauteDaNota(db: Banco, chave: string): Promise<"1.01" | "1.02"> {
+  if (!chave) return "1.01";
+  const r = await db.from("erp_portal_global_notas").select("dados").eq("chave", chave).limit(1);
+  if (migracaoAusente(r.error)) return "1.01";
+  if (r.error) throw new DomainError("Não foi possível ler os dados fiscais da NFS-e.");
+  return (r.data?.[0]?.dados as FiscalNfse | undefined)?.leiaute === "1.02" ? "1.02" : "1.01";
+}
+
+type ContextoFiscal = { fiscal: FiscalNfse; pagador?: ConfiguracaoGlobal["pagador"] };
+
+async function contextoFiscal(
+  db: Banco, tituloId: string, clienteId: string, cliente: Record<string, unknown>,
+  valor: string,
+): Promise<ContextoFiscal | null> {
+  if (tituloId) {
+    const r = await db.from("erp_portal_cobrancas").select("*").eq("titulo_id", tituloId).maybeSingle();
+    if (r.error && !migracaoAusente(r.error)) throw new DomainError("Não foi possível ler a cobrança do portal.");
+    const c = r.data as Record<string, any> | null;
+    if (c && Number(c.contrato) === 2) {
+      if (c.status === "cancelada" || c.status === "estornada") throw new DomainError("Não é possível emitir NFS-e para cobrança cancelada ou estornada.");
+      const config = c.configuracao as ConfiguracaoGlobal;
+      const calculo = c.dados?.fiscal as CalculoFiscal | undefined;
+      if (!calculo?.periodo) throw new DomainError("A cobrança não tem o cálculo fiscal.");
+      if (String(c.cliente_id) !== clienteId || reaisToCents(valor) !== calculo.valor_bruto_centavos) {
+        throw new DomainError("O título difere do fechamento do portal. Confira o cliente e o valor antes de emitir a NFS-e.");
+      }
+      const linhas = (c.dados?.linhas ?? []) as LinhaCalculo[];
+      const fiscais = linhas.filter((l) => l.valor_ahr_centavos > 0).map((l) => l.fiscal);
+      verificarNotaUnica(fiscais);
+      const modelo = fiscais[0] ?? config.produtos.find((p) => p.ativo)?.fiscal ?? fiscalPadrao("mensalidade");
+      return { fiscal: criarFiscalNfse(config, calculo, modelo, fimDoMes(String(c.dados.mes))), pagador: config.pagador };
+    }
+  }
+
+  const r = await db.from("erp_portal_global").select("versao,configuracao").order("versao", { ascending: true });
+  if (migracaoAusente(r.error)) return null;
+  if (r.error) throw new DomainError("Não foi possível ler os parâmetros fiscais da NFS-e.");
+  const atual = versaoVigente((r.data ?? []) as { versao: number; configuracao: ConfiguracaoGlobal }[]);
+  if (!atual?.configuracao.nfse.aplicar_outras_notas) return null;
+  const config = atual.configuracao;
+  const data = hojeGlobal();
+  const periodo = periodoFiscal(config, data);
+  if (!periodo.confirmado || !periodo.regime_ahr) throw new DomainError(`Confirme as regras fiscais de "${periodo.nome}" nos parâmetros globais.`);
+  const ehAcesys = config.pagador.erp_cliente_id === clienteId;
+  const documento = String(cliente.document ?? "").replace(/\D/g, "");
+  // As demais notas preservam os códigos de serviço já configurados no servidor.
+  const modelo: FiscalProduto = {
+    ...fiscalPadrao("outro"),
+    codigo_tributacao_nacional: codigoTributacaoNacional((process.env.NFSE_ITEM_SERVICO ?? "").trim()),
+    codigo_tributacao_municipal: null,
+    codigo_nbs: null,
+  };
+  let p = periodo;
+  if (!ehAcesys) {
+    p = {
+      ...periodo,
+      tipo_pessoa: documento.length === 11 ? "pessoa_fisica" : "pj_privada",
+      regime_acesys: null,
+    };
+  }
+  const c: ConfiguracaoGlobal = { ...config, periodos_fiscais: [p] };
+  const bruto = reaisToCents(valor);
+  const calculo = calcularFiscal(c, data, [{
+    produto: "outro", nome: "Serviço", versao_configuracao: null, fornecedor: null,
+    quantidade: 1, franquia: 0, quantidade_estornada: 0, vendas_centavos: bruto,
+    participacao_acesys_centavos: 0, valor_ahr_centavos: bruto, custo_centavos: 0, fiscal: modelo,
+  }], []);
+  calculo.periodo = { ...calculo.periodo };
+  return { fiscal: criarFiscalNfse(config, calculo, modelo, null), pagador: ehAcesys ? config.pagador : undefined };
 }
 
 export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, unknown>): Promise<{ id: string }> {
@@ -500,7 +586,15 @@ export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, un
   const { data: centro, error: centroErro } = await db.from("erp_centros_custo").select("id, ativo").eq("id", centroId).maybeSingle();
   if (centroErro) throw new DomainError("Não foi possível ler o centro de custo.");
   if (!centro?.ativo) throw new DomainError("Informe o centro de custo.");
-  const prestador = configPrestador();
+  const contexto = await contextoFiscal(db, salvo?.id ?? "", clienteId, cliente, salvo?.valor ?? texto(dados, "valor"));
+  const fiscal = contexto?.fiscal;
+  const prestador = configPrestador(fiscal);
+  if (fiscal) {
+    // A produção restrita aceita somente o leiaute 1.02.
+    if (prestador.ambiente === 2) fiscal.leiaute = "1.02";
+    const disponivel = await db.from("erp_portal_global_notas").select("id").limit(1);
+    if (disponivel.error) throw new DomainError("Falta atualizar o banco. Rode sql/portal-global.sql no SQL Editor do projeto do ERP.");
+  }
   const agora = new Date();
   const emissao = emissaoDps(agora);
   const vencimento = salvo?.vencimento ?? texto(dados, "vencimento");
@@ -516,7 +610,7 @@ export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, un
     forma: salvo?.forma ?? texto(dados, "forma"),
     banco: salvo?.banco ?? texto(dados, "banco"),
     documento: String(cliente.document ?? ""),
-    nome: String(cliente.name ?? ""),
+    nome: contexto?.pagador?.razao_social || String(cliente.name ?? ""),
     email: String(cliente.email ?? ""),
     logradouro: String(cliente.logradouro ?? ""),
     numero: String(cliente.numero ?? ""),
@@ -525,7 +619,7 @@ export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, un
     uf: String(cliente.uf ?? ""),
     cep,
     complemento: String(cliente.complemento ?? ""),
-    cMunTomador: await codigoTomador(String(cliente.cidade ?? ""), String(cliente.uf ?? ""), cep),
+    cMunTomador: contexto?.pagador?.municipio_ibge || await codigoTomador(String(cliente.cidade ?? ""), String(cliente.uf ?? ""), cep),
     cMunPrestador: prestador.cMun,
     cnpjPrestador: prestador.cnpj,
     inscricaoMunicipal: "",
@@ -538,13 +632,24 @@ export async function emitirNfseECriarTitulo(db: Banco, dados: Record<string, un
     emitidoEm: emissao.emitidoEm,
     ambiente: prestador.ambiente,
   });
-  const xml = assinarDps(montarDps(pedido), prestador.chave, prestador.certificado);
+  const xml = assinarDps(montarDps(pedido, fiscal), prestador.chave, prestador.certificado);
   const enviado = gzipSync(Buffer.from(xml, "utf8")).toString("base64");
-  const resposta = await postarSefin(prestador.base, prestador.certificado, prestador.chave, enviado);
+  const base = fiscal ? baseNfse(prestador.base, fiscal.leiaute) : prestador.base;
+  const resposta = await postarSefin(base, prestador.certificado, prestador.chave, enviado);
   const corpo = incorporarXml(resposta.texto);
   const id = salvo
     ? await aplicarNotaNoTitulo(gravadorNoTitulo(db, salvo.id), salvo.id, pedido, resposta.status, corpo)
     : await aplicarNota(gravador(db), pedido, resposta.status, corpo);
+  if (fiscal) {
+    const nota = lerNotaAutorizada(resposta.status, corpo, pedido.descricao, pedido.valor);
+    const notas = await db.from("erp_nfse").select("conta_receber_id").eq("id_externo", nota.chave);
+    const ids = [...new Set([id, ...(notas.data ?? []).map((n) => String(n.conta_receber_id))])];
+    const gravado = await db.from("erp_portal_global_notas").upsert(
+      ids.map((conta) => ({ conta_receber_id: conta, chave: nota.chave, numero: nota.numero, dados: fiscal, xml })),
+      { onConflict: "conta_receber_id,chave" },
+    );
+    if (gravado.error) throw new DomainError("A nota foi autorizada, mas os dados fiscais não foram gravados. Confira a nota antes de emitir outra.");
+  }
   try {
     const chaveNota = lerNotaAutorizada(resposta.status, corpo, pedido.descricao, pedido.valor).chave;
     await guardarPdf(db, id, chaveNota, prestador.certificado, prestador.chave, pedido.ambiente === 1, corpo);
@@ -714,7 +819,7 @@ async function guardarPdf(
     await gravador(db).gravarPdf(tituloId, oficial);
     return;
   }
-  const xml = xmlNoCorpo(corpo) || (await consultarXmlNfse(chaveAcesso, certificado, chave, producao));
+  const xml = xmlNoCorpo(corpo) || (await consultarXmlNfse(chaveAcesso, certificado, chave, producao, await leiauteDaNota(db, chaveAcesso)));
   await gravador(db).gravarPdf(tituloId, pdfDaNota(null, xml, chaveAcesso));
 }
 
@@ -753,8 +858,8 @@ async function pdfOficialDanfse(chave: string, certificado: string, chavePrivada
   }
 }
 
-async function consultarXmlNfse(chave: string, certificado: string, chavePrivada: string, producao: boolean): Promise<string> {
-  const base = producao ? "https://sefin.nfse.gov.br/SefinNacional" : "https://sefin.producaorestrita.nfse.gov.br/SefinNacional";
+async function consultarXmlNfse(chave: string, certificado: string, chavePrivada: string, producao: boolean, leiaute: "1.01" | "1.02" = "1.01"): Promise<string> {
+  const base = baseNfse(producao ? "https://sefin.nfse.gov.br/SefinNacional" : "https://sefin.producaorestrita.nfse.gov.br/SefinNacional", leiaute);
   const resposta = await httpsGet(`${base}/nfse/${chave}`, certificado, chavePrivada, { accept: "application/json" });
   if (resposta.status !== 200) throw new DomainError("Não foi possível ler a NFS-e autorizada.");
   const xml = xmlNoCorpo(incorporarXml(resposta.corpo.toString("utf8")));
@@ -995,9 +1100,14 @@ export async function cancelarNfseDoTitulo(db: Banco, dados: Record<string, unkn
     emitidoEm: instanteBrasil(new Date()),
   });
   const conexao = conexaoNfse();
-  const xml = assinarEvento(montarEventoCancelamento(pedido), conexao.chave, conexao.certificado);
+  const leiaute = await leiauteDaNota(db, typeof data.id_externo === "string" ? data.id_externo.trim() : "");
+  const pedidoXml = montarEventoCancelamento(pedido);
+  const xml = assinarEvento(
+    leiaute === "1.02" ? pedidoXml.replace('<pedRegEvento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01">', '<pedRegEvento xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.02">') : pedidoXml,
+    conexao.chave, conexao.certificado,
+  );
   const enviado = gzipSync(Buffer.from(xml, "utf8")).toString("base64");
-  const resposta = await postarEvento(ambiente.base, pedido.chave, conexao.certificado, conexao.chave, enviado);
+  const resposta = await postarEvento(baseNfse(ambiente.base, leiaute), pedido.chave, conexao.certificado, conexao.chave, enviado);
   const nfseId = String(data.id);
   const chaveNota = typeof data.id_externo === "string" ? data.id_externo.trim() : "";
   await aplicarCancelamento(async () => {
