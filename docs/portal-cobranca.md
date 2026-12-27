@@ -4,9 +4,10 @@ Em **Portal de consultas** (`/parametros/portal-consultas`), administradores e o
 
 ## Preparação
 
-1. Faça uma cópia de segurança do banco. Aplique `sql/titulos-grupo.sql`, `sql/boleto-cora.sql`, `sql/boleto-cora-vencimento.sql`, `sql/nfse-nacional.sql`, `sql/nfse-parcelas.sql`, `sql/portal-consultas.sql` e `sql/portal-cobranca.sql`, se ainda não estiverem aplicados.
+1. Faça uma cópia de segurança do banco. No SQL Editor do projeto Supabase do ERP, execute inteiro `sql/portal-instalacao-completa.sql`. Esse arquivo reúne todas as etapas em uma única transação e pode ser usado em um banco sem o portal ou com migrações parciais. Ele ignora os pré-requisitos já aplicados.
+   Para executar separadamente, aplique `sql/pessoas.sql`, `sql/titulos-grupo.sql`, `sql/boleto-cora.sql`, `sql/boleto-cora-vencimento.sql`, `sql/nfse-nacional.sql`, `sql/nfse-parcelas.sql`, `sql/portal-consultas.sql` e `sql/portal-cobranca.sql`, se ainda não estiverem aplicados.
 2. Atualize o portal de consultas para aceitar o contrato 2.
-3. Execute `sql/portal-global.sql` e publique esta versão do ERP. A migração pode ser repetida. Ela arquiva as configurações anteriores por cliente e a tabela de preços, que passam a ser somente leitura. Cobranças e títulos anteriores são preservados.
+3. Se estiver executando os scripts separadamente, execute `sql/portal-global.sql`. Depois, publique esta versão do ERP. A migração pode ser repetida. Ela arquiva as configurações anteriores por cliente e a tabela de preços, que passam a ser somente leitura. Cobranças e títulos anteriores são preservados.
 4. Configure no ERP `PORTAL_CONSULTAS_URL` e `PORTAL_ERP_SECRET`. No portal, configure `PORTAL_ERP_URL` com o endereço do servidor do ERP. Opcionalmente, use `PORTAL_TO_ERP_SECRET` nos dois servidores para separar o segredo do sentido portal → ERP.
 5. Em `/parametros/portal-consultas`, escolha o cadastro da Acesys como pagadora, informe os serviços e confirme com a contabilidade o regime tributário e as regras de cada vigência fiscal. O portal começa inativo, sem preços definidos.
 6. Cadastre um centro de custo indireto ativo ou escolha o centro de custo nos parâmetros globais.
@@ -14,6 +15,9 @@ Em **Portal de consultas** (`/parametros/portal-consultas`), administradores e o
 8. Para enviar as cobranças por e-mail ao contato de cobrança, defina `PORTAL_COBRANCA_EMAIL=true` e configure o envio de e-mail existente.
 
 Se for necessário executar novamente um dos scripts anteriores, execute `sql/portal-global.sql` depois dele.
+
+A configuração global fica no menu **Portal de consultas** (`/parametros/portal-consultas`), disponível para administradores e financeiro. Na aba **Acesys e faturamento**, escolha o cadastro da Acesys como pagadora.
+Em **Pessoas**, abra um cliente e selecione **Portal de consultas**. Essa aba mostra os parâmetros globais vigentes em modo de leitura e as configurações anteriores do cliente. A Acesys também exibe suas cobranças. Os demais clientes exibem as cobranças anteriores pelo botão **Ver cobranças anteriores**.
 
 ## Funcionamento
 

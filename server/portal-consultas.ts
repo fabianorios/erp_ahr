@@ -2,6 +2,7 @@ import { DomainError } from "../src/services/erp/domain.ts";
 import { createHmac } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { reenviarGlobais } from "./portal-global.ts";
+import { MENSAGEM_MIGRACAO_PORTAL } from "./portal-migracao.ts";
 import {
   idValido,
   podeConfigurarPortal,
@@ -41,8 +42,8 @@ function bancoFalhou(error: { message: string; code?: string } | null): void {
   if (error.message.includes("PORTAL_CONFLITO")) throw new ErroPortal(409, "Outra pessoa alterou esta configuração. Recarregue os dados antes de salvar.");
   if (error.message.includes("PORTAL_CLIENTE_NAO_ENCONTRADO")) throw new ErroPortal(404, "Cliente não encontrado.");
   if (error.message.includes("PORTAL_NAO_CLIENTE")) throw new ErroPortal(400, "O portal de consultas só pode ser ativado para uma pessoa cadastrada como cliente.");
-  if (["42P01", "PGRST205", "PGRST202", "42883"].includes(error.code ?? "")) {
-    throw new ErroPortal(503, "Falta criar a configuração do portal no banco. Rode sql/portal-consultas.sql no SQL Editor do projeto do ERP.");
+  if (["42P01", "PGRST205", "PGRST202", "42883", "42703", "PGRST204"].includes(error.code ?? "")) {
+    throw new ErroPortal(503, MENSAGEM_MIGRACAO_PORTAL);
   }
   console.error("Portal de consultas: erro no banco", error.code ?? "");
   throw new ErroPortal(500, "Não foi possível acessar a configuração do portal no banco.");

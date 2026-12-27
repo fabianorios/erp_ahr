@@ -1,4 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { MENSAGEM_MIGRACAO_PORTAL } from "./portal-migracao.ts";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { DomainError, formatBrl } from "../src/services/erp/domain.ts";
 import { lerConsultaCora, hojeBrasil } from "../src/services/erp/cora.ts";
@@ -56,7 +57,7 @@ function ok(r: { data?: any; error: { message: string; code?: string } | null })
     if (m.includes("PORTAL_CONFIGURACAO_INVALIDA")) throw new Erro(400, "Versão da configuração não encontrada.");
     if (m.includes("PORTAL_SEM_CENTRO")) throw new Erro(400, "Cadastre um centro de custo indireto ativo.");
     if (["42P01", "PGRST205", "PGRST202", "42883"].includes(r.error.code ?? "")) {
-      throw new Erro(503, "Falta atualizar o banco. Rode sql/portal-cobranca.sql no SQL Editor do projeto do ERP.");
+      throw new Erro(503, MENSAGEM_MIGRACAO_PORTAL);
     }
     if (r.error.code === "23505") throw new Erro(409, "Este registro já existe.");
     console.error("Cobrança do portal: erro no banco", r.error.code ?? "", m.slice(0, 200));
